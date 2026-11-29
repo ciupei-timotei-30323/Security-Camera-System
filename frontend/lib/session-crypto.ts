@@ -1,4 +1,11 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { getSessionSecret } from "./session-config.ts";
+
+export {
+  getSessionSecret,
+  MIN_SESSION_SECRET_BYTES,
+  SessionSecretError,
+} from "./session-config.ts";
 
 /**
  * Sealed BFF session cookie.
@@ -11,9 +18,6 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 
 export const SESSION_COOKIE_NAME = "bff_session";
 
-/** AES-256 needs 32 bytes; shorter secrets are rejected outright. */
-export const MIN_SESSION_SECRET_BYTES = 32;
-
 const TOKEN_VERSION = "v1";
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
@@ -25,35 +29,6 @@ export interface BffSession {
   edgeJwt: string;
   /** Token expiry as unix seconds (mirrors the backend JWT `exp`). */
   exp: number;
-}
-
-export class SessionSecretError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "SessionSecretError";
-  }
-}
-
-/**
- * Reads and validates `BFF_SESSION_SECRET`. Throws a hard error (fail fast at startup/first use)
- * when the secret is missing or shorter than 32 bytes.
- */
-export function getSessionSecret(): string {
-  const secret = process.env.BFF_SESSION_SECRET?.trim();
-
-  if (!secret) {
-    throw new SessionSecretError(
-      "BFF_SESSION_SECRET is not configured. Set it to a random value of at least 32 bytes.",
-    );
-  }
-
-  if (Buffer.byteLength(secret, "utf8") < MIN_SESSION_SECRET_BYTES) {
-    throw new SessionSecretError(
-      `BFF_SESSION_SECRET must be at least ${MIN_SESSION_SECRET_BYTES} bytes long.`,
-    );
-  }
-
-  return secret;
 }
 
 /** Deterministic 32-byte AES key derived from an arbitrary-length secret. */

@@ -7,6 +7,7 @@ import {
   postWhepOffer,
   WebRtcPlayerController,
   WebRtcUnavailableError,
+  type IceServer,
   type PeerConnectionLike,
   type WebRtcScheduler,
 } from "./webrtc-player.ts";
@@ -116,6 +117,7 @@ const TICKET = {
   mqttWsUrl: "wss://mqtt.example.com/mqtt",
   mqttUsername: "dashboard",
   mqttPassword: "dashboard-pass",
+  iceServers: [{ urls: "stun:stun.cloudflare.com:3478" }],
 };
 
 function jsonResponse(status: number, body: unknown): Response {
@@ -139,6 +141,7 @@ interface Harness {
   scheduler: ReturnType<typeof createScheduler>;
   requests: CapturedRequest[];
   streams: MediaStream[];
+  peerConfigs: Array<{ iceServers: IceServer[] }>;
 }
 
 function createHarness(
@@ -151,11 +154,15 @@ function createHarness(
   const peer = new FakePeerConnection();
   const requests: CapturedRequest[] = [];
   const streams: MediaStream[] = [];
+  const peerConfigs: Array<{ iceServers: IceServer[] }> = [];
 
   const controller = new WebRtcPlayerController({
     scheduler,
     iceTimeoutMs,
-    createPeerConnection: () => peer,
+    createPeerConnection: (config) => {
+      peerConfigs.push(config);
+      return peer;
+    },
     onStream: (stream) => streams.push(stream),
     fetch: async (input, init) => {
       const request: CapturedRequest = {
@@ -169,7 +176,7 @@ function createHarness(
     },
   });
 
-  return { controller, peer, scheduler, requests, streams };
+  return { controller, peer, scheduler, requests, streams, peerConfigs };
 }
 
 test("fetchRealtimeTicket sends the sealed cookie and validates the WHEP fields", async () => {
@@ -218,13 +225,13 @@ test("fetchRealtimeTicket surfaces the 503 detail when MediaMTX is not configure
         async () =>
           jsonResponse(503, {
             title: "Realtime unavailable",
-            detail: "WebRTC is not configured. Set MEDIAMTX_PUBLIC_URL.",
+            detail: "MediaMTX is not configured for this camera system.",
           }),
         "/api/realtime/ticket",
       ),
     (error: unknown) => {
       assert.ok(error instanceof WebRtcUnavailableError);
-      assert.match(error.message, /MEDIAMTX_PUBLIC_URL/);
+      assert.match(error.message, /MediaMTX is not configured/);
       return true;
     },
   );
@@ -234,12 +241,12 @@ test("fetchRealtimeTicket rejects a ticket without a WHEP URL or token", async (
   await assert.rejects(
     () =>
       fetchRealtimeTicket(
-        async () => jsonResponse(200, { systemId: "sys-001", webrtcWhepUrl: "", streamToken: "" }),
+        async () => jsonResponse(200, { ...TICKET, webrtcWhepUrl: "", streamToken: "" }),
         "/api/realtime/ticket",
       ),
     (error: unknown) => {
       assert.ok(error instanceof WebRtcUnavailableError);
-      assert.match(error.message, /missing the WHEP URL or stream token/);
+      assert.match(error.message, /missing valid WHEP or ICE details/);
       return true;
     },
   );
@@ -292,10 +299,17 @@ test("postWhepOffer maps MediaMTX 404/401/403 to actionable messages", async () 
   );
 });
 
-test("start() negotiates: ticket -> offer -> answer -> live on the first track", async () => {
-  const { controller, peer, requests, streams } = createHarness((request) => {
+test("start() negotiates using ticket ICE servers and reaches live on the first track", async () => {
+  const turnTicket = {
+    ...TICKET,
+    iceServers: [
+      { urls: "stun:stun.cloudflare.com:3478" },
+      { urls: "turn:turn.example.com:3478", username: "temporary", credential: "short-lived" },
+    ],
+  };
+  const { controller, peer, requests, streams, peerConfigs } = createHarness((request) => {
     if (request.url === "/api/realtime/ticket") {
-      return jsonResponse(200, TICKET);
+      return jsonResponse(200, turnTicket);
     }
     if (request.url === TICKET.webrtcWhepUrl) {
       return sdpResponse(201, "v=0\r\nanswer-sdp", "https://cam.example.com/sys-001/whep/abc123");
@@ -307,6 +321,7 @@ test("start() negotiates: ticket -> offer -> answer -> live on the first track",
   await new Promise((resolve) => setImmediate(resolve));
 
   assert.deepEqual(peer.transceivers, [{ kind: "video", direction: "recvonly" }]);
+  assert.deepEqual(peerConfigs[0]?.iceServers, turnTicket.iceServers);
   assert.equal(peer.localDescriptions.length, 1);
   assert.equal(peer.remoteDescriptions.length, 1);
   assert.equal(peer.remoteDescriptions[0]?.type, "answer");

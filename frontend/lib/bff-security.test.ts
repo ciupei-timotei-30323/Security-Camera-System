@@ -6,7 +6,8 @@ import { handleLogout } from "./bff-logout.ts";
 import { sealSession, SESSION_COOKIE_NAME } from "./session-crypto.ts";
 import { sessionCookieOptions } from "./session-cookie.ts";
 import { isRouteAllowed } from "./route-allowlist.ts";
-import { buildUpstreamHeaders, parseEdgeBackends, resolveBackendUrl } from "./edge-router.ts";
+import { buildUpstreamHeaders } from "./edge-router.ts";
+import { clearTenantConfigCache } from "./tenant-config.ts";
 
 const SECRET = "test-bff-session-secret-at-least-32-bytes-long";
 const REAL_FETCH = globalThis.fetch;
@@ -23,6 +24,22 @@ function captureFetch(responder: () => Response): Captured[] {
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input as string, init);
+    const url = new URL(request.url);
+
+    if (url.pathname.startsWith("/api/internal/tenants/")) {
+      const systemId = url.pathname.split("/").at(-1) ?? "";
+      if (systemId !== "sys-001" && systemId !== "sys-002") {
+        return jsonResponse(404, { error: "Tenant not found" });
+      }
+      return jsonResponse(200, {
+        systemId,
+        backendUrl: `https://${systemId}-api.example.com`,
+        mediamtxUrl: `https://${systemId}-cam.example.com`,
+        mqttWsUrl: `wss://${systemId}-mqtt.example.com/mqtt`,
+        mqttUsername: "dashboard",
+        mqttPassword: "dashboard-pass",
+      });
+    }
 
     calls.push({
       url: request.url,
@@ -63,14 +80,13 @@ function proxyRequest(
 }
 
 beforeEach(() => {
+  clearTenantConfigCache();
   process.env.BFF_SESSION_SECRET = SECRET;
-  process.env.EDGE_BACKENDS_JSON = JSON.stringify({
-    "sys-001": "http://100.64.0.10:8080",
-    "sys-002": "http://security-camera-backend-2:8080",
-  });
-  delete process.env.BACKEND_URL;
+  process.env.EXTERNAL_AUTH_URL = "https://auth.example.com";
+  process.env.TENANT_CONFIG_READ_SECRET = "tenant-read-secret";
+  process.env.CF_ACCESS_CLIENT_ID = "test-access-client-id";
+  process.env.CF_ACCESS_CLIENT_SECRET = "test-access-client-secret";
   delete process.env.ALLOWED_ORIGINS;
-  delete process.env.EXTERNAL_AUTH_URL;
   delete process.env.COOKIE_SECURE;
 });
 
@@ -150,8 +166,10 @@ test("proxy strips X-Api-Key, X-Internal-Secret and client Authorization", async
   assert.equal(calls.length, 1);
 
   const upstream = calls[0];
-  assert.equal(upstream.url, "http://100.64.0.10:8080/api/system/status");
+  assert.equal(upstream.url, "https://sys-001-api.example.com/api/system/status");
   assert.equal(upstream.headers.get("authorization"), "Bearer jwt-for-sys-001");
+  assert.equal(upstream.headers.get("cf-access-client-id"), "test-access-client-id");
+  assert.equal(upstream.headers.get("cf-access-client-secret"), "test-access-client-secret");
   assert.equal(upstream.headers.get("x-api-key"), null);
   assert.equal(upstream.headers.get("x-internal-secret"), null);
   assert.equal(upstream.headers.get("cookie"), null);
@@ -358,7 +376,7 @@ test("proxy routes strictly by the sealed systemId and 403s unmapped systems", a
 
   assert.equal(response.status, 200);
   // A query-string `systemId` must never influence the upstream target.
-  assert.equal(calls[0].url, "http://100.64.0.10:8080/api/system/status?systemId=sys-002");
+  assert.equal(calls[0].url, "https://sys-001-api.example.com/api/system/status?systemId=sys-002");
 
   const unmapped = await handleProxy(
     proxyRequest("system/status", { headers: { cookie: sessionCookie("sys-999") } }),
@@ -400,30 +418,21 @@ test("upstream 401 is turned into a cleared session", async () => {
   assert.match(response.headers.get("set-cookie") ?? "", /bff_session=;/);
 });
 
-// --- edge resolution -------------------------------------------------------------------------
+// --- tenant routing and explicit local-user tenant selection -------------------------------
 
-test("EDGE_BACKENDS_JSON is parsed defensively", () => {
-  assert.deepEqual(parseEdgeBackends('{"sys-001":"http://10.0.0.1:8080/"}'), {
-    "sys-001": "http://10.0.0.1:8080",
-  });
-  assert.deepEqual(parseEdgeBackends("not json"), {});
-  assert.deepEqual(parseEdgeBackends('{"bad id":"http://10.0.0.1"}'), {});
-  assert.deepEqual(parseEdgeBackends('{"sys-001":"file:///etc/passwd"}'), {});
+test("proxy uses the sealed tenant id to query the tenant registry", async () => {
+  const calls = captureFetch(() => jsonResponse(200, { ok: true }));
+
+  const response = await handleProxy(
+    proxyRequest("system/status", { headers: { cookie: sessionCookie("sys-002") } }),
+    ["system", "status"],
+  );
+
+  assert.equal(response.status, 200);
+  assert.equal(calls[0]?.url, "https://sys-002-api.example.com/api/system/status");
 });
 
-test("resolveBackendUrl falls back to BACKEND_URL only when no map entry exists", () => {
-  process.env.BACKEND_URL = "http://security-camera-backend:8080";
-
-  assert.equal(resolveBackendUrl("sys-001"), "http://100.64.0.10:8080");
-  assert.equal(resolveBackendUrl("default"), "http://security-camera-backend:8080");
-
-  delete process.env.EDGE_BACKENDS_JSON;
-
-  assert.equal(resolveBackendUrl("anything"), "http://security-camera-backend:8080");
-  assert.throws(() => resolveBackendUrl("bad id!"), /Invalid camera system id/);
-});
-
-// --- (c) login never leaks SYSTEM_ID_REQUIRED before checking passwords -----------------------
+// --- local login always requires a tenant id unless factory IAM identifies the tenant --------
 
 function loginRequest(body: unknown): Request {
   return new Request("https://dashboard.example.com/api/auth/login", {
@@ -437,7 +446,7 @@ function loginRequest(body: unknown): Request {
   });
 }
 
-test("login with a systemId seals the JWT into the cookie and never returns it", async () => {
+test("login with a systemId routes through tenant registry and seals JWT into the cookie", async () => {
   const calls = captureFetch(() =>
     jsonResponse(200, {
       token: "backend-jwt-1",
@@ -451,7 +460,8 @@ test("login with a systemId seals the JWT into the cookie and never returns it",
   );
 
   assert.equal(response.status, 200);
-  assert.equal(calls[0].url, "http://100.64.0.10:8080/api/auth/login");
+  assert.equal(calls[0].url, "https://sys-001-api.example.com/api/auth/login");
+  assert.equal(calls[0].headers.get("cf-access-client-id"), "test-access-client-id");
 
   const raw = await response.text();
   assert.equal(raw.includes("backend-jwt-1"), false, "the raw JWT must never reach JS");
@@ -463,61 +473,21 @@ test("login with a systemId seals the JWT into the cookie and never returns it",
   assert.match(setCookie, /Path=\//);
 });
 
-test("login without systemId returns 401 when no backend authenticates", async () => {
+test("local login without a systemId requires explicit tenant selection", async () => {
   captureFetch(() => jsonResponse(401, { title: "Unauthorized" }));
 
   const response = await handleLogin(loginRequest({ username: "admin", password: "wrong" }));
 
-  assert.equal(response.status, 401);
+  assert.equal(response.status, 400);
+  assert.equal(((await response.json()) as { code?: string }).code, "SYSTEM_ID_REQUIRED");
 });
 
-test("login without systemId seals the session when exactly one system authenticates", async () => {
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const url = input instanceof Request ? input.url : String(input);
-
-    if (url.startsWith("http://100.64.0.10:8080")) {
-      return jsonResponse(401, { title: "Unauthorized" });
-    }
-
-    return jsonResponse(200, {
-      token: "jwt-sys-002",
-      expiresAtUtc: new Date(Date.now() + 600_000).toISOString(),
-      user: { id: 2, username: "admin", role: "Admin", systemId: "sys-002" },
-    });
-  }) as typeof fetch;
-
-  const response = await handleLogin(loginRequest({ username: "admin", password: "secret" }));
-
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get("set-cookie") ?? "", /bff_session=v1\./);
-});
-
-test("login without systemId only asks for one when 2+ passwords match", async () => {
-  // Systems where the username exists but the password is wrong must not trigger
-  // SYSTEM_ID_REQUIRED — they answer 401 like any unknown user.
+test("local login requires the systemId before attempting password authentication", async () => {
   captureFetch(() => jsonResponse(401, { title: "Unauthorized" }));
 
-  const noneMatch = await handleLogin(loginRequest({ username: "admin", password: "wrong" }));
-
-  assert.equal(noneMatch.status, 401);
-  assert.equal(
-    ((await noneMatch.clone().json()) as { code?: string }).code,
-    undefined,
-    "a plain 401 must not carry SYSTEM_ID_REQUIRED",
-  );
-
-  captureFetch(() =>
-    jsonResponse(200, {
-      token: "jwt",
-      expiresAtUtc: new Date(Date.now() + 600_000).toISOString(),
-      user: { id: 1, username: "admin", role: "Admin", systemId: "sys-001" },
-    }),
-  );
-
-  const manyMatch = await handleLogin(loginRequest({ username: "admin", password: "shared" }));
-
-  assert.equal(manyMatch.status, 400);
-  assert.equal(((await manyMatch.json()) as { code?: string }).code, "SYSTEM_ID_REQUIRED");
+  const response = await handleLogin(loginRequest({ username: "admin", password: "secret" }));
+  assert.equal(response.status, 400);
+  assert.equal(((await response.json()) as { code?: string }).code, "SYSTEM_ID_REQUIRED");
 });
 
 test("login rejects invalid systemId and cross-origin attempts before touching a backend", async () => {
@@ -560,7 +530,7 @@ test("logout revokes the backend jti and always clears the cookie", async () => 
   );
 
   assert.equal(response.status, 200);
-  assert.equal(calls[0].url, "http://100.64.0.10:8080/api/auth/logout");
+  assert.equal(calls[0].url, "https://sys-001-api.example.com/api/auth/logout");
   assert.equal(calls[0].method, "POST");
   assert.equal(calls[0].headers.get("authorization"), "Bearer jwt-for-sys-001");
   assert.match(response.headers.get("set-cookie") ?? "", /bff_session=;/);
@@ -589,28 +559,38 @@ test("logout clears the cookie even when the backend is unreachable", async () =
 // --- (d) production refuses to start without a strong session secret ---------------------------
 
 test("startup validation fails without a strong BFF_SESSION_SECRET", async () => {
-  const { assertSessionSecretConfigured } = await import("./session.ts").catch(() => ({
-    assertSessionSecretConfigured: undefined,
-  }));
-
-  if (!assertSessionSecretConfigured) {
-    // `session.ts` pulls in `next/headers`; assert on the dependency-free core instead.
-    const { getSessionSecret } = await import("./session-crypto.ts");
-
-    delete process.env.BFF_SESSION_SECRET;
-    assert.throws(() => getSessionSecret(), /BFF_SESSION_SECRET is not configured/);
-
-    process.env.BFF_SESSION_SECRET = "too-short";
-    assert.throws(() => getSessionSecret(), /at least 32 bytes/);
-
-    process.env.BFF_SESSION_SECRET = SECRET;
-    assert.equal(getSessionSecret(), SECRET);
-
-    return;
-  }
+  const { assertSessionSecretConfigured } = await import("./session-startup.ts");
 
   delete process.env.BFF_SESSION_SECRET;
   assert.throws(() => assertSessionSecretConfigured(), /BFF_SESSION_SECRET is not configured/);
+  process.env.BFF_SESSION_SECRET = "replace-me-with-a-long-random-secret-value";
+  assert.throws(() => assertSessionSecretConfigured(), /development\/sample value/);
+});
+
+test("production startup requires tenant registry and Cloudflare Access credentials", async () => {
+  const { assertProductionBffConfig } = await import("./edge-router.ts");
+  const env = {
+    NODE_ENV: "production",
+    EXTERNAL_AUTH_URL: "https://auth.example.com",
+    INTERNAL_API_SECRET: "internal-secret-12345678901234567890",
+    TENANT_CONFIG_READ_SECRET: "tenant-read-secret-12345678901234567890",
+  };
+  assert.throws(
+    () => assertProductionBffConfig(env),
+    /Cloudflare Access service-token credentials/,
+  );
+
+  assert.doesNotThrow(() =>
+    assertProductionBffConfig({
+      ...env,
+      CF_ACCESS_CLIENT_ID: "client-id",
+      CF_ACCESS_CLIENT_SECRET: "client-secret",
+    }),
+  );
+  assert.throws(
+    () => assertProductionBffConfig({ ...env, TENANT_CONFIG_READ_SECRET: undefined }),
+    /TENANT_CONFIG_READ_SECRET/,
+  );
 });
 
 // --- (e) client-address forwarding is opt-in ---------------------------------------------------

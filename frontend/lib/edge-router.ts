@@ -2,8 +2,7 @@
  * Private edge resolver + request hygiene helpers.
  *
  * The backend is never assumed to have a public URL: the BFF picks an upstream target strictly
- * from a verified `systemId` (taken from the sealed session cookie), using `EDGE_BACKENDS_JSON`
- * (private Tailscale/LAN/Docker URLs) with `BACKEND_URL` as the single-backend fallback.
+ * from a verified `systemId` (taken from the sealed session cookie), using the tenant registry.
  *
  * This module is dependency-free (no `next/*`, no `react`) so it can be unit tested directly with
  * `node --test`.
@@ -65,126 +64,6 @@ export class BackendNotConfiguredError extends Error {
 
 export function isValidSystemId(value: unknown): value is string {
   return typeof value === "string" && SYSTEM_ID_PATTERN.test(value);
-}
-
-function normalizeBaseUrl(rawUrl: string, source: string): string {
-  const candidate = rawUrl.trim().replace(/\/+$/, "");
-
-  if (!candidate) {
-    throw new BackendNotConfiguredError(`${source} is empty for this camera system.`);
-  }
-
-  let url: URL;
-
-  try {
-    url = new URL(candidate);
-  } catch {
-    throw new BackendNotConfiguredError(`${source} ('${candidate}') is not a valid URL.`);
-  }
-
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new BackendNotConfiguredError(`${source} must use http or https.`);
-  }
-
-  return candidate;
-}
-
-/**
- * Parses `EDGE_BACKENDS_JSON` (e.g. `{"sys-001":"http://100.64.0.10:8080"}`). Invalid keys or
- * unusable URLs are dropped rather than trusted; a malformed document yields an empty map.
- */
-export function parseEdgeBackends(raw: string | undefined | null): Record<string, string> {
-  if (!raw || !raw.trim()) {
-    return {};
-  }
-
-  let parsed: unknown;
-
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return {};
-  }
-
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return {};
-  }
-
-  const backends: Record<string, string> = {};
-
-  for (const [systemId, url] of Object.entries(parsed as Record<string, unknown>)) {
-    if (!isValidSystemId(systemId) || typeof url !== "string") {
-      continue;
-    }
-
-    try {
-      backends[systemId] = normalizeBaseUrl(url, `EDGE_BACKENDS_JSON['${systemId}']`);
-    } catch {
-      // Ignore broken entries instead of failing every request.
-    }
-  }
-
-  return backends;
-}
-
-export function getEdgeBackends(): Record<string, string> {
-  return parseEdgeBackends(process.env.EDGE_BACKENDS_JSON);
-}
-
-/** Single-backend fallback used for local demos or a single-Pi deployment. */
-export function getDefaultBackendUrl(): string | null {
-  const raw = process.env.BACKEND_URL;
-
-  if (!raw || !raw.trim()) {
-    return null;
-  }
-
-  return normalizeBaseUrl(raw, "BACKEND_URL");
-}
-
-/** All private backends the BFF may talk to. Never includes a public hostname by design. */
-export function getCandidateBackends(): Record<string, string> {
-  const backends = getEdgeBackends();
-  const fallback = getDefaultBackendUrl();
-
-  if (fallback && Object.keys(backends).length === 0) {
-    return { [process.env.BACKEND_DEFAULT_SYSTEM_ID?.trim() || "default"]: fallback };
-  }
-
-  return backends;
-}
-
-/**
- * Resolves the private upstream URL for a *verified* system id.
- *
- * Throws `UnknownSystemError` when the id is malformed or unmapped (callers answer 403), and
- * `BackendNotConfiguredError` when no backend at all is configured (callers answer 500).
- */
-export function resolveBackendUrl(systemId: string): string {
-  if (!isValidSystemId(systemId)) {
-    throw new UnknownSystemError(`Invalid camera system id '${systemId}'.`);
-  }
-
-  const backends = getEdgeBackends();
-  const mapped = backends[systemId];
-
-  if (mapped) {
-    return mapped;
-  }
-
-  const fallback = getDefaultBackendUrl();
-
-  if (fallback) {
-    return fallback;
-  }
-
-  if (Object.keys(backends).length > 0) {
-    throw new UnknownSystemError(`Camera system '${systemId}' has no configured backend.`);
-  }
-
-  throw new BackendNotConfiguredError(
-    "No backend is configured. Set EDGE_BACKENDS_JSON or BACKEND_URL.",
-  );
 }
 
 export function getConfiguredOrigins(): string[] {
@@ -275,6 +154,60 @@ export function isRequestOriginAllowed(
   });
 }
 
+export function getCloudflareAccessHeaders(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Headers {
+  const headers = new Headers();
+  const accessClientId = env.CF_ACCESS_CLIENT_ID?.trim();
+  const accessClientSecret = env.CF_ACCESS_CLIENT_SECRET?.trim();
+
+  if (Boolean(accessClientId) !== Boolean(accessClientSecret)) {
+    throw new BackendNotConfiguredError(
+      "Cloudflare Access service-token credentials must be configured together.",
+    );
+  }
+  if (accessClientId && accessClientSecret) {
+    headers.set("CF-Access-Client-Id", accessClientId);
+    headers.set("CF-Access-Client-Secret", accessClientSecret);
+  } else if (env.NODE_ENV === "production") {
+    throw new BackendNotConfiguredError(
+      "Cloudflare Access service-token credentials are required in production.",
+    );
+  }
+  return headers;
+}
+
+export function assertProductionBffConfig(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): void {
+  const missing = ["INTERNAL_API_SECRET", "TENANT_CONFIG_READ_SECRET"].filter((name) => {
+    const value = env[name]?.trim();
+    return (
+      !value ||
+      Buffer.byteLength(value, "utf8") < 32 ||
+      /^(change-me|replace-me|dev-only-)/i.test(value)
+    );
+  });
+  const workerUrl = env.EXTERNAL_AUTH_URL?.trim() ?? "";
+  let validWorkerUrl = false;
+  try {
+    const parsed = new URL(workerUrl);
+    validWorkerUrl =
+      parsed.protocol === "https:" &&
+      parsed.hostname !== "localhost" &&
+      !parsed.hostname.endsWith(".localhost") &&
+      !parsed.hostname.endsWith(".example.workers.dev") &&
+      parsed.pathname === "/";
+  } catch {
+    validWorkerUrl = false;
+  }
+  if (!validWorkerUrl) missing.push("EXTERNAL_AUTH_URL (deployed HTTPS Worker URL)");
+  if (missing.length > 0) {
+    throw new Error(`Production BFF configuration is incomplete: ${missing.join(", ")}.`);
+  }
+  getCloudflareAccessHeaders(env);
+}
+
 /**
  * Builds the upstream request headers: a strict allowlist plus the backend-issued JWT. Any
  * client-supplied `Authorization`, `X-Api-Key` or `X-Internal-Secret` is impossible to leak
@@ -297,6 +230,8 @@ export function buildUpstreamHeaders(request: Request, edgeJwt: string): Headers
 
   headers.set("Authorization", `Bearer ${edgeJwt}`);
 
+  getCloudflareAccessHeaders().forEach((value, name) => headers.set(name, value));
+
   // The backend rate limits logins per client IP; without this every request would look like it
   // came from the dashboard container. Only forwarded when the deployment opts in, since these
   // headers are spoofable unless a trusted proxy (Cloudflare, Traefik, ...) overwrites them.
@@ -304,6 +239,16 @@ export function buildUpstreamHeaders(request: Request, edgeJwt: string): Headers
 
   if (clientIp) {
     headers.set("X-Forwarded-For", clientIp);
+  }
+  if (trustProxyHeaders()) {
+    const forwardedProto = request.headers
+      .get("x-forwarded-proto")
+      ?.split(",", 1)[0]
+      ?.trim()
+      .toLowerCase();
+    if (forwardedProto === "http" || forwardedProto === "https") {
+      headers.set("X-Forwarded-Proto", forwardedProto);
+    }
   }
 
   return headers;

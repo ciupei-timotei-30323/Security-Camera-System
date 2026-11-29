@@ -4,7 +4,7 @@
  * rather than surface as a broken login for the first visitor.
  */
 export async function register(): Promise<void> {
-  const { assertSessionSecretConfigured } = await import("@/lib/session");
+  const { assertSessionSecretConfigured } = await import("@/lib/session-startup");
 
   if (process.env.NODE_ENV === "production") {
     // Throwing aborts server startup.

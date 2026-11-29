@@ -21,7 +21,9 @@ public sealed class ProductionSecretValidationTests
     {
         ["Jwt:Secret"] = StrongJwtSecret,
         ["PiAuth:ApiKey"] = "pi-key-" + Guid.NewGuid().ToString("N"),
+        ["DB_URL"] = "Host=postgres;Port=5432;Database=security_camera;Username=security_camera;Password=local-db-password;SSL Mode=Disable",
         ["ExternalAuth:InternalSecret"] = "internal-" + Guid.NewGuid().ToString("N"),
+        ["ExternalAuth:BaseUrl"] = "https://external-auth.example.workers.dev",
         ["ExternalAuth:UseStub"] = "false",
         ["Admin:DeviceCode"] = "CAM-8842-ZX19"
     };
@@ -76,6 +78,30 @@ public sealed class ProductionSecretValidationTests
     }
 
     [Fact]
+    public void Validate_WithRemoteDatabaseUrl_Throws()
+    {
+        var values = SafeSecrets();
+        values["DB_URL"] = "Host=database.example.com;Database=security_camera";
+
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => ProductionSecretValidator.Validate(BuildConfiguration(values), isDevelopment: false));
+
+        Assert.Contains("local Compose postgres service", exception.Message);
+    }
+
+    [Fact]
+    public void Validate_WithLocalExternalAuthUrl_Throws()
+    {
+        var values = SafeSecrets();
+        values["ExternalAuth:BaseUrl"] = "https://localhost:3001";
+
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => ProductionSecretValidator.Validate(BuildConfiguration(values), isDevelopment: false));
+
+        Assert.Contains("must not point to localhost", exception.Message);
+    }
+
+    [Fact]
     public void Validate_WithDefaultSamplePiKey_Throws()
     {
         var values = SafeSecrets();
@@ -97,6 +123,18 @@ public sealed class ProductionSecretValidationTests
             () => ProductionSecretValidator.Validate(BuildConfiguration(values), isDevelopment: false));
 
         Assert.Contains("PiAuth:AlertTerminalSystems:sys-001", exception.Message);
+    }
+
+    [Fact]
+    public void Validate_WithDefaultSingleSiteAlertTerminalKey_Throws()
+    {
+        var values = SafeSecrets();
+        values["PiAuth:AlertTerminalApiKey"] = "dev-alert-terminal-key-sys-001";
+
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => ProductionSecretValidator.Validate(BuildConfiguration(values), isDevelopment: false));
+
+        Assert.Contains("PiAuth:AlertTerminalApiKey", exception.Message);
     }
 
     [Fact]

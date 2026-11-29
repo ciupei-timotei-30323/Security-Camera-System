@@ -9,7 +9,7 @@ public sealed class NotificationOptions
     public int EmailCooldownSeconds { get; set; } = 60;
 
     /// <summary>Base URL of the web dashboard, used in alert e-mail links.</summary>
-    public string DashboardBaseUrl { get; set; } = "http://localhost:5173";
+    public string DashboardBaseUrl { get; set; } = string.Empty;
 
     /// <summary>Base delay for e-mail retries; grows exponentially per attempt.</summary>
     public int EmailRetryBaseDelayMilliseconds { get; set; } = 1000;

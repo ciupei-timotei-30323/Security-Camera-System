@@ -28,6 +28,12 @@ public sealed class PiAuthOptions
     public string? NodeSystemId { get; set; }
 
     /// <summary>
+    /// Optional terminal key for a single-site Compose deployment. It is assigned to
+    /// <see cref="NodeSystemId"/> after binding so Compose does not need a dynamic env-var name.
+    /// </summary>
+    public string AlertTerminalApiKey { get; set; } = string.Empty;
+
+    /// <summary>
     /// Additional camera kits, keyed by <c>SystemId</c> with the raw API key as the value.
     /// Environment variables use <c>PiAuth__Systems__sys-002</c>.
     /// </summary>

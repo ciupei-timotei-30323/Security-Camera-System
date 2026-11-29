@@ -59,6 +59,24 @@ public static class ProductionSecretValidator
 
         var problems = new List<string>();
 
+        var databaseUrl = configuration["DB_URL"];
+        if (string.IsNullOrWhiteSpace(databaseUrl))
+        {
+            problems.Add("DB_URL is not configured.");
+        }
+        else if (databaseUrl.Contains("neon.tech", StringComparison.OrdinalIgnoreCase))
+        {
+            problems.Add("DB_URL must point to the local edge database, not Neon.");
+        }
+        else if (!databaseUrl.TrimStart().StartsWith("Host=postgres;", StringComparison.OrdinalIgnoreCase))
+        {
+            problems.Add("DB_URL must target the local Compose postgres service.");
+        }
+        if (!string.IsNullOrWhiteSpace(configuration["NEON_DB_URL"]))
+        {
+            problems.Add("NEON_DB_URL must not be configured on a customer edge server.");
+        }
+
         var jwtSecret = configuration["Jwt:Secret"];
         if (string.IsNullOrWhiteSpace(jwtSecret))
         {
@@ -85,6 +103,10 @@ public static class ProductionSecretValidator
         {
             CheckSecret(apiKey, $"PiAuth:AlertTerminalSystems:{systemId}", problems);
         }
+        CheckSecret(
+            configuration["PiAuth:AlertTerminalApiKey"],
+            "PiAuth:AlertTerminalApiKey",
+            problems);
 
         var internalSecret = configuration["ExternalAuth:InternalSecret"];
         if (string.IsNullOrWhiteSpace(internalSecret))
@@ -100,10 +122,32 @@ public static class ProductionSecretValidator
         {
             problems.Add("ExternalAuth:UseStub must be false outside Development.");
         }
+        var externalAuthBaseUrl = configuration["ExternalAuth:BaseUrl"];
+        if (!Uri.TryCreate(externalAuthBaseUrl, UriKind.Absolute, out var externalAuthUri)
+            || externalAuthUri.Scheme != Uri.UriSchemeHttps)
+        {
+            problems.Add("ExternalAuth:BaseUrl must be an absolute HTTPS Worker URL.");
+        }
+        else if (externalAuthUri.IsLoopback
+                 || string.Equals(externalAuthUri.Host, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            problems.Add("ExternalAuth:BaseUrl must not point to localhost in production.");
+        }
 
         if (ReadKeyedSecrets(configuration, "ExternalAuth:StubAccounts").Count > 0)
         {
             problems.Add("ExternalAuth:StubAccounts must be empty outside Development.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(configuration["Smtp:Host"]))
+        {
+            var dashboardBaseUrl = configuration["Notifications:DashboardBaseUrl"];
+            if (!Uri.TryCreate(dashboardBaseUrl, UriKind.Absolute, out var dashboardUri)
+                || dashboardUri.Scheme != Uri.UriSchemeHttps)
+            {
+                problems.Add(
+                    "Notifications:DashboardBaseUrl must be an absolute HTTPS URL when SMTP is configured.");
+            }
         }
 
         // The device code is the built-in admin's initial password, so a shipped placeholder is

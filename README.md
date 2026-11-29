@@ -4,11 +4,27 @@ ASP.NET Core backend for the Raspberry Pi security camera. The API is multi-tena
 sub-user, entrance log, away-mode setting and Pi API key belongs to exactly one camera system
 (`SystemId`, for example `sys-001` or `sys-002`).
 
-## Web dashboard
+## Hybrid edge/cloud deployment
 
-The Next.js dashboard lives in [`frontend/`](frontend/) and is the **only** publicly reachable
-service. Every browser request goes to a same-origin BFF, which proxies it to a private backend.
-The backend never has a public URL or domain.
+The Next.js dashboard in [`frontend/`](frontend/) is hosted on Vercel and is the only public web
+entry point. Its BFF resolves each authenticated session's `systemId` through the cloud
+[`external-auth-service/`](external-auth-service/) Worker (Neon PostgreSQL), then proxies to that
+site's edge backend. Tenant routing is cached in each BFF process for 60 seconds; onboarding a
+site does not require a Vercel redeploy.
+
+Each customer premises runs its own Compose stack: ASP.NET backend, local PostgreSQL, CV service,
+Mosquitto, MediaMTX, and `cloudflared`. The edge database has no published port and never uses
+Neon. A technician provisions one named Cloudflare Tunnel per site, with three hostnames:
+
+| Hostname | Tunnel origin | Access |
+|---|---|---|
+| `sys-001-api.<domain>` | `security-camera-backend:8080` | Cloudflare Access service token; only the Vercel BFF receives the token |
+| `sys-001-cam.<domain>` | `mediamtx:8889` | Public WHEP signaling; stream token validated by the edge backend |
+| `sys-001-mqtt.<domain>` | `mosquitto:9001` | Public WSS; per-tenant MQTT credentials |
+
+The generated edge API URL is always HTTPS and the frontend injects `CF-Access-Client-Id` /
+`CF-Access-Client-Secret` server-side. Those service-token credentials are stored in the technician
+artifact and Vercel environment, never in the customer edge `.env` or browser bundle.
 
 The BFF seals the backend JWT (plus the camera system it belongs to) into its own cookie rather than
 storing the backend's token:
@@ -25,61 +41,36 @@ storing the backend's token:
   forwards `Authorization: Bearer <edgeJwt>` upstream.
 - Expired or tampered cookies are rejected and cleared immediately.
 
-Upstream targets come from `EDGE_BACKENDS_JSON` (a `systemId` → private URL map, e.g.
-`{"sys-001":"http://100.64.0.10:8080"}`) with `BACKEND_URL` as the single-backend fallback. A
-`systemId` that is not mapped is rejected with `403`; a `systemId` is never read from query
-parameters, headers or request bodies to pick a target.
+Upstream targets are read from the Worker tenant registry; a `systemId` is never read from
+query parameters, headers or request bodies to pick a target. Unknown or inactive tenants fail
+closed.
 
 Local development:
 
 ```bash
 cd frontend
-cp .env.example .env.local   # BACKEND_URL=http://localhost:8080 (or: scripts/init_env.py)
+cp .env.example .env.local   # fill Worker and BFF secrets
 npm install
 npm run dev                  # http://localhost:3000
 ```
 
-The root `compose.yaml` also defines a `dashboard` service on port `3000`
-with `BACKEND_URL=http://security-camera-backend:8080` and the backend on the private
-`security-camera-internal` network only.
+For local development, provide a deployed/test Worker and tenant registry credentials in
+`frontend/.env.local`. Set the Cloudflare Access token values for a protected edge API.
 
 ### Network exposure
 
-Only `dashboard` publishes a host port (`3000`). The backend, PostgreSQL, `cv-service` and
-`external-auth-service` live on the private Docker network; none of them is reachable from the
-host, LAN or internet except through the BFF. `mailpit` is bound to `127.0.0.1` as a
-development-only exception. All containers run as non-root with `no-new-privileges`.
+The backend, local PostgreSQL, CV service, Mosquitto and MediaMTX are on the
+`security-camera-internal` network. PostgreSQL has no published port; the backend, MQTT, and RTSP
+listeners bind only to the configured site LAN address for local devices. `cloudflared` reaches
+the API, WHEP and MQTT WebSocket origins over the Docker network. No Tailscale sidecar is used.
 
-`mosquitto` (`1883`, `9001`) and `mediamtx` (`8554`, `8889`, `8189/udp`) are deliberate published
-exceptions because the Pi and the ESP32 terminals live outside Docker; put `mqtts://` plus `wss://`
-in front of the broker before exposing it beyond a trusted LAN.
+The Raspberry Pi and ESP32 use local LAN endpoints from the generated `pi.env` and `config.h`:
+`http://<edge-lan-ip>:8080`, `rtsp://<edge-lan-ip>:8554`, and MQTT at `<edge-lan-ip>:1883`.
+They do not use public hostnames to reach the edge server.
 
-#### Reaching the backend from the Raspberry Pi
-
-The backend publishes no host port, so a Pi **cannot** use `http://<lan-ip>:8080`. Instead, the
-`tailscale` service joins the tailnet from inside the backend's network namespace
-(`network_mode: service:security-camera-backend`), so the backend answers at
-`http://<TS_HOSTNAME>:8080` over the mesh with no extra binding and nothing added to the LAN.
-
-```bash
-# 1. create a tagged (ideally ephemeral) auth key: Tailscale admin -> Settings -> Keys
-# 2. put it in .env
-TS_AUTHKEY=tskey-auth-...            # required
-TS_HOSTNAME=security-camera-backend  # the tailnet name Pi clients will use
-# 3. start the mesh sidecar (it is opt-in via a compose profile)
-docker compose --profile tailscale up -d
-```
-
-The Pi then uses `BACKEND_URL=http://security-camera-backend:8080` and the ESP32 fallback uses
-`FALLBACK_STATUS_URL=http://security-camera-backend:8080/api/device/status`. Remote camera sites
-can point `EDGE_BACKENDS_JSON` at the same tailnet name, e.g.
-`{"sys-002":"http://edge-sys-002:8080"}`.
-
-Sign in with one of the seeded factory administrators from the `external-auth-service` seed:
-`cam_admin_1` / `factory-pass-sys-001` (system `sys-001`) or `cam_admin_2` /
-`factory-pass-sys-002` (system `sys-002`). The built-in `admin` account (system `sys-001`) uses
-the `Admin__DeviceCode` that was configured when the account was first created; the existing
-database may still have an older device code.
+Factory administrator credentials are generated/stored in the technician-only
+`dist/provisioning/<systemId>/technician.env` file during commissioning. The built-in local
+`admin` account uses the generated `Admin__DeviceCode`.
 
 ## Raspberry Pi capture daemon
 
@@ -284,8 +275,9 @@ those passwords **before** the first `docker compose up`, or delete the
 
 The Pi publishes hardware-encoded H.264 over RTSP to MediaMTX (`bluenviron/mediamtx`), and the
 browser plays it over WebRTC directly — video never traverses Next.js. `mediamtx/mediamtx.yml`
-enables RTSP on `:8554`, WebRTC on `:8889` (WHEP signalling) and the ICE UDP mux on `:8189`, and
-delegates authorization to the backend:
+enables RTSP on `:8554`, WebRTC on `:8889` (WHEP signaling), and the ICE UDP mux on `:8189`.
+Cloudflare Tunnel proxies the HTTPS WHEP signaling path, not UDP ICE. The default configuration
+uses Cloudflare's free STUN service; no UDP ICE port is published through the tunnel:
 
 ```yaml
 authMethod: http
@@ -304,6 +296,15 @@ protocol, id, query }` payload and enforces tenant isolation:
 - **`read`** — the dashboard JWT arrives as `token` (or `token=` query parameter). Its signature,
   expiry and revoked `jti` are validated and its `system_id` claim must equal the path. `200 OK`
   with `{ "expireAt": "<jwt exp, ISO-8601>" }` on match, `401` otherwise.
+
+The webhook's `ip` value is not used to select or authorize a tenant; publish/read decisions are
+based on the camera key or JWT claim and the requested MediaMTX path. `GET /api/realtime/ticket`
+always includes `stun:stun.cloudflare.com:3478`. If both `CLOUDFLARE_TURN_KEY_ID` and
+`CLOUDFLARE_TURN_API_TOKEN` are configured in Vercel, the BFF requests short-lived Cloudflare
+Realtime TURN credentials and appends them to `iceServers`; without both, tickets succeed with
+STUN only. Some restrictive CGNAT/firewall paths cannot establish direct ICE using STUN. The player
+then switches to the authenticated `/api/camera/stream` MJPEG fallback. TURN improves reachability
+when configured but is optional and is not part of the zero-cost default.
 
 MediaMTX refuses to start when any key in `mediamtx.yml` has the wrong YAML type, and because it
 is `restart: unless-stopped` the symptom is a silent `Restarting` container — no `:8554` listener,
@@ -326,18 +327,19 @@ the sealed `bff_session` cookie and returns
 ```json
 {
   "systemId": "sys-001",
-  "webrtcWhepUrl": "https://cam.example.com/sys-001/whep",
+  "webrtcWhepUrl": "https://sys-001-cam.example.com/sys-001/whep",
   "streamToken": "<edgeJwt>",
-  "mqttWsUrl": "wss://cam.example.com/mqtt",
+  "mqttWsUrl": "wss://sys-001-mqtt.example.com/mqtt",
   "mqttUsername": "dashboard",
-  "mqttPassword": "..."
+  "mqttPassword": "...",
+  "iceServers": [{ "urls": ["stun:stun.cloudflare.com:3478"] }]
 }
 ```
 
 The tenant always comes from the cookie, never from a query string or header, so a caller cannot
-request another system's stream. The WHEP URL is built from `MEDIAMTX_PUBLIC_URL` (or
-`NEXT_PUBLIC_MEDIAMTX_URL`); the broker URL from `MQTT_PUBLIC_WS_URL`. When either is unset the
-ticket returns empty values and the dashboard keeps its MJPEG fallback and 3-second polling.
+request another system's stream. The WHEP URL, MQTT URL and credentials come from the cached
+Worker tenant registry. If WebRTC cannot connect, the dashboard uses the edge backend's MJPEG
+stream fallback.
 
 ### Away mode
 
@@ -381,7 +383,8 @@ system. If the same username exists in several systems and `systemId` is omitted
 
 ## External factory-admin contract
 
-Set `ExternalAuth:UseStub=false` and `ExternalAuth:BaseUrl` to the real service. The backend calls:
+The cloud Worker validates factory administrator credentials and serves tenant endpoint records
+from Neon. The edge backend calls:
 
 ```
 POST {ExternalAuth:BaseUrl}/api/internal/validate-admin
@@ -391,26 +394,23 @@ X-Internal-Secret: <ExternalAuth:InternalSecret>
 { "username": "cam_admin_1", "password": "..." }
 ```
 
-The local Neon-backed implementation lives in [`external-auth-service/`](external-auth-service/).
-It exposes `GET /health` and the validation endpoint above; the validation endpoint returns
-`403` when `INTERNAL_API_SECRET` is configured and the header is missing or wrong.
+The Worker also exposes technician-only `POST /api/internal/provision/tenant` and BFF-only
+`GET /api/internal/tenants/:systemId`. Provisioning hashes the factory admin password and Pi API
+key, encrypts MQTT credentials at rest, and upserts `factory_kits` and `tenant_endpoints`.
+`INTERNAL_API_SECRET`, `TENANT_CONFIG_READ_SECRET`, and `PROVISIONING_API_SECRET` are separate
+secrets; the last is only used on the technician machine and Worker. See
+[`external-auth-service/README.md`](external-auth-service/README.md) for Neon schema, migrations,
+and Worker configuration.
 
 Expected responses:
 
 - `200 OK` — credentials are valid:
 
   ```json
-  {
-    "systemId": "sys-001",
-    "username": "cam_admin_1",
-    "piApiKey": "optional-camera-kit-api-key"
-  }
+  { "systemId": "sys-001", "username": "cam_admin_sys-001" }
   ```
 
-  `systemId`, `username` and `piApiKey` camelCase spellings are accepted; the backend also
-  accepts the legacy `system_id` and `pi_api_key` snake_case spellings. `piApiKey` is optional;
-  when present its SHA-256 hash is stored in `PiDevices` so the camera kit can ingest frames as
-  that system.
+  The edge retains its raw Pi API key locally; Neon stores only its SHA-256 digest.
 - `401 Unauthorized` or `404 Not Found` — invalid credentials. The backend then tries the local
   `Users` table (sub-user fallback).
 - Any other status — treated as an outage and surfaced as a server error; there is no insecure
@@ -421,26 +421,21 @@ Expected responses:
 | Setting | Compose/default value | Purpose |
 |---|---|---|
 | `ExternalAuth__UseStub` | `false` in `compose.yaml`, `true` in Development | Uses `StubAccounts` instead of HTTP |
-| `ExternalAuth__BaseUrl` | `http://external-auth-service:3001` | External IAM service base URL |
+| `ExternalAuth__BaseUrl` | deployed HTTPS Worker URL | External IAM service base URL |
 | `ExternalAuth__InternalSecret` | `${INTERNAL_API_SECRET}` | Shared `X-Internal-Secret` header value |
-| `NEON_DB_URL` | Neon connection string | Database URL passed to the external service |
-| `INTERNAL_API_SECRET` | long random value | Header secret shared by backend and external service |
-| `ExternalAuth__StubAccounts__cam_admin_1__SystemId` | `sys-001` | Stub account tenant |
-| `ExternalAuth__StubAccounts__cam_admin_1__Password` | `factory-pass-sys-001` | Stub password |
-| `ExternalAuth__StubAccounts__cam_admin_1__PiApiKey` | `dev-pi-key-sys-001` | Optional kit key |
-| `PiAuth__ApiKey` | `dev-only-api-key` | Legacy single-Pi key (mapped to `sys-001`) |
-| `PiAuth__DefaultSystemId` | `sys-001` | Tenant for the legacy key |
-| `PiAuth__Systems__sys-002` | `dev-only-api-key-sys-002` | Additional kit key per system |
-| `PiAuth__AlertTerminalSystems__sys-001` | `dev-alert-terminal-key-sys-001` | Terminal key for `sys-001` |
-| `PiAuth__AlertTerminalSystems__sys-002` | `dev-alert-terminal-key-sys-002` | Terminal key for `sys-002` |
+| `DB_URL` | local `postgres` service | Per-site edge database; never Neon |
+| `POSTGRES_PASSWORD` | unique generated value | Local edge PostgreSQL password |
+| `INTERNAL_API_SECRET` | long random value | Shared Worker/backend/BFF admin-validation secret |
+| `PiAuth__ApiKey` | unique generated value | Site's Pi API key |
+| `ALERT_TERMINAL_API_KEY` | unique generated value | Site's ESP32 terminal key |
 | `Notifications__EmailCooldownSeconds` | `60` | Per-system e-mail cooldown |
-| `Notifications__DashboardBaseUrl` | `http://localhost:3000` | Dashboard base for alert links |
+| `Notifications__DashboardBaseUrl` | Vercel dashboard URL | Dashboard base for alert links |
 | `Notifications__EmailRetryBaseDelayMilliseconds` | `1000` | First retry delay (doubles per retry) |
-| `Smtp__Host` / `Smtp__Port` | `mailpit` / `1025` | SMTP server (compose default) |
+| `Smtp__Host` / `Smtp__Port` | empty / `587` | Optional external SMTP server; empty disables email |
 | `Smtp__FromAddress` | `alerts@security-camera.local` | Alert sender address |
 | `Alarm__DurationSeconds` | `15` | Terminal alarm window after a suspect event |
 | `Jwt__ExpirationMinutes` | `30` | Dashboard token lifetime (logout revokes the `jti`) |
-| `PiAuth__NodeSystemId` | empty | Pins a single-Pi deployment to its own `SystemId` |
+| `PiAuth__NodeSystemId` | `${SYSTEM_ID}` | Pins the edge backend to this site's `SystemId` |
 | `Cors__AllowedOrigins` | empty | Explicit CORS allow-list; CORS is disabled when empty |
 | `Auth__LoginRateLimit__PermitLimit` / `WindowSeconds` | `5` / `60` | Per-IP login requests per window |
 | `Auth__LoginLockout__MaxFailures` / `LockoutSeconds` | `5` / `300` | Per username/system lockout |
@@ -453,28 +448,28 @@ mapped in Development, and request bodies are capped by Kestrel (10 MB) with per
 (10 MB for events, 250 KB for camera frames). Uploaded images are validated by magic bytes, not by
 content type, before anything is written to disk.
 
-`appsettings.Development.json`, `compose.yaml` and `.env.example` contain the two sample factory
-kits (`cam_admin_1` → `sys-001`, `cam_admin_2` → `sys-002`). The external service seeds the same
-defaults into Neon. Never use the sample passwords in production.
+The `Development` profile can still use the local stub accounts in
+`appsettings.Development.json`. Production factory-admin accounts are created by the technician
+workflow, not seeded with shared sample passwords.
 
 ### Provisioning every environment file
 
-[`scripts/init_env.py`](scripts/init_env.py) generates and keeps in sync every secret-bearing file
-in one pass (standard library only, Python 3.9+):
+[`scripts/init_env.py`](scripts/init_env.py) generates per-site files and optionally performs the
+remote technician commissioning workflow (Python 3.9+, standard library only):
 
 | File | Consumed by |
 | --- | --- |
-| `.env` | `compose.yaml`, the backend, `mosquitto`, `mediamtx`, the `tailscale` sidecar |
-| `external-auth-service/.env` | the seed script and direct Node runs |
-| `frontend/.env.local` | `next dev` on the host |
+| `.env` | Compose edge stack and local PostgreSQL |
+| `frontend/.env.local` | local `next dev` and BFF secrets |
 | `dist/devices/<systemId>/pi.env` | `/etc/security-camera-pi.env` on the Pi (systemd `EnvironmentFile`) |
 | `dist/devices/<systemId>/config.h` | `esp32-alert-terminal/include/config.h` |
+| `dist/provisioning/<systemId>/technician.env` | one-time admin and Cloudflare Access credentials; technician only |
 
 ```bash
 scripts/init_env.py                          # idempotent: fills only what is missing
-scripts/init_env.py --systems sys-001,sys-002
-scripts/init_env.py --non-interactive        # CI: no prompts, values from the environment
-scripts/init_env.py --rotate                 # new secrets everywhere (see the warning below)
+scripts/init_env.py --systems sys-001 --provision
+scripts/init_env.py --non-interactive        # no prompts, values from the environment
+scripts/init_env.py --rotate                 # rotate site secrets (see warning below)
 scripts/init_env.py --check                  # verify mode 600, .gitignore, placeholders, sync
 scripts/init_env.py --push-pi pi@cam-001 --system sys-001
 scripts/init_env.py --flash-esp32 --system sys-001
@@ -482,33 +477,22 @@ scripts/init_env.py --flash-esp32 --system sys-001
 
 What it generates and what it asks for:
 
-- **Generated** with `secrets.token_urlsafe(32)` when missing: `Jwt__Secret`, `BFF_SESSION_SECRET`,
-  `INTERNAL_API_SECRET`, `MQTT_BACKEND_PASS`, `MQTT_CLIENT_PASS`, a Pi key per system
-  (`PiAuth__ApiKey` for `PiAuth__DefaultSystemId`, `sys-001` unless pinned, and
-  `PiAuth__Systems__<id>` for every other system), a terminal key per system
-  (`PiAuth__AlertTerminalSystems__<id>`) and the factory-admin seed passwords. Values that already
-  exist and are not repository placeholders are preserved verbatim, comments included.
-- **Asked for** (they cannot be generated): `NEON_DB_URL`, `TS_AUTHKEY`, `MEDIAMTX_PUBLIC_URL`,
-  `MQTT_PUBLIC_WS_URL`, the LAN address the Pi/ESP32 dial, and the Wi-Fi SSID/password. `DB_URL` is
-  derived from `NEON_DB_URL` (Neon's `sslmode=require` becomes Npgsql's `SSL Mode=VerifyFull`) unless
-  it is already set. An empty answer keeps the shown default; `--non-interactive` never prompts and
-  reads missing values from the process environment instead. An explicitly empty value already in
-  `.env` (`MEDIAMTX_PUBLIC_URL=`, `MQTT_PUBLIC_WS_URL=`, `TS_AUTHKEY=`) means "disabled" and is
-  never replaced by a default.
-- The LAN address (`RTSP_HOST` in `pi.env`, `MQTT_HOST` in `config.h`) is remembered: with no
-  flag it is taken from an existing `pi.env`/`config.h`, else from `MEDIAMTX_PUBLIC_URL` /
-  `MQTT_PUBLIC_WS_URL`, else prompted. Passing `--lan-host` (or typing an address when prompted)
-  **overrides** a wrong stored value everywhere instead of silently keeping it — re-run
-  `scripts/init_env.py --lan-host <correct-ip>` to repair a stale address, then re-push the Pi
-  and re-flash the terminal.
-- `INTERNAL_API_SECRET` is written as `ExternalAuth__InternalSecret` in the root `.env` and into
-  `external-auth-service/.env`; `BFF_SESSION_SECRET` and `INTERNAL_API_SECRET` are mirrored into
-  `frontend/.env.local`. `SEED_PI_API_KEY_SYS_00N` always equals the backend's key for that system so
-  a re-seed cannot desynchronize a Pi.
-- Every generated file is mode `0600`, `dist/` is added to `.gitignore` when missing, and the script
-  fails rather than leaving a `dev-*`, `factory-pass-*` or `change-me*` value behind (those make
-  `ProductionSecretValidator` refuse to boot). `Admin__DeviceCode` is never rotated because it is the
-  built-in admin's stored password.
+- **Generated**: site ID, unique local PostgreSQL password and `DB_URL`, JWT/BFF/internal secrets,
+  MQTT credentials, Pi and ESP32 API keys, plus local device configuration. Existing real values are
+  preserved unless `--rotate` is used.
+- **Technician-only `--provision` inputs** (process environment; never written to edge files):
+  `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`, `PUBLIC_DOMAIN`,
+  `PROVISIONING_API_SECRET`, and `TENANT_CONFIG_READ_SECRET`. `INTERNAL_API_SECRET` must match the
+  deployed Worker. The script creates/updates a remotely managed tunnel, three proxied CNAMEs, an
+  Access service token/policy for the API hostname, and the Worker tenant registry record.
+- The Worker receives the factory admin password, Pi key, MQTT credentials and three public URLs.
+  It stores hashes/encrypted MQTT credentials; the edge `.env` contains only local operational
+  secrets and the per-site tunnel token. Cloudflare account API credentials and Worker provisioning
+  secrets remain on the technician machine.
+- `--lan-host` chooses local LAN targets for the Pi and ESP32; these are never derived from public
+  URLs. `pi.env` and `config.h` point to the on-premises API, RTSP and MQTT listeners.
+- Every generated secret file is mode `0600`; `dist/` is added to `.gitignore`; the script checks
+  placeholders and rejects `NEON_DB_URL` on customer edge servers.
 
 Its own tests run without Docker, network access or a database, against a temporary repository
 skeleton:
@@ -527,43 +511,22 @@ docker compose up -d mosquitto
 ```
 
 Rotating also invalidates every `bff_session` cookie, requires re-pushing each `pi.env` / re-flashing
-each ESP32, and needs the `INTERNAL_API_SECRET` Cloudflare secret updated
-(`npx wrangler secret put INTERNAL_API_SECRET`) plus a fresh `npm run seed`.
+each ESP32, and requires the new `INTERNAL_API_SECRET` to be deployed consistently to the Worker,
+Vercel and edge stack. Re-provision factory admin credentials if they were rotated.
 
-### Running the external auth service locally
+### Local Worker development
 
-1. Run `scripts/init_env.py` (see above); it writes `NEON_DB_URL` and a shared
-   `INTERNAL_API_SECRET` in the root `.env` (used by Compose) and `DATABASE_URL` + the same
-   `INTERNAL_API_SECRET` in `external-auth-service/.env` (used by the
-   seed script and direct Node runs).
-2. Create the `factory_kits` table and upsert the sample kits:
+For local Worker tests and development, configure Neon and Worker secrets only in
+`external-auth-service/.dev.vars` or your local Worker environment:
 
-   ```bash
-   cd external-auth-service
-   npm install
-   npm run seed
-   ```
+The edge Compose stack does not run or receive Neon credentials. Run Worker tests with
+`cd external-auth-service && npm test`; deploy the cloud Worker separately as documented in its
+README.
 
-3. Start the stack from the repository root:
+## Development-only multi-tenant checks
 
-   ```bash
-   docker compose up --build
-   ```
-
-   The backend waits for the `external-auth-service` healthcheck and calls it at
-   `http://external-auth-service:3001`. The service is internal to the Compose bridge network and
-   publishes no host port; for local debugging outside Compose, point `ExternalAuth__BaseUrl` at a
-   locally running instance instead of publishing one.
-
-For manual Cloudflare Workers deployment later, see
-[`external-auth-service/README.md`](external-auth-service/README.md). No deployment is performed
-by the local setup.
-
-## Testing two camera systems locally
-
-With the Compose stack (`ExternalAuth:UseStub=false`), both factory admins are validated by the
-Neon-backed external service using the seeded sample kits. With a direct `dotnet run` in the
-Development profile (`ExternalAuth:UseStub=true`), they are validated by the local stub.
+The following sample accounts and API keys are for a direct `dotnet run` in the Development
+profile only. They are not provisioned into production Neon and must never be exposed publicly.
 
 1. Log in as the two administrators:
 

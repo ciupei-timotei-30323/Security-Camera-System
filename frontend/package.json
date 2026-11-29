@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test components/live-feed.test.ts lib/bff-security.test.ts lib/live-updates.test.ts lib/realtime-ticket.test.ts lib/webrtc-player.test.ts"
+    "test": "node --experimental-strip-types --test components/live-feed.test.ts lib/bff-security.test.ts lib/live-updates.test.ts lib/realtime-ticket.test.ts lib/tenant-config.test.ts lib/webrtc-player.test.ts"
   },
   "dependencies": {
     "@babel/runtime": "^7.29.15",

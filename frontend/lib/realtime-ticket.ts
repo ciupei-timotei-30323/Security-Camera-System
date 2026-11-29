@@ -1,30 +1,23 @@
 import { readCookie } from "./cookies.ts";
 import { isValidSystemId } from "./edge-router.ts";
+import { getTenantConfig, TenantConfigNotFoundError, TenantConfigUnavailableError } from "./tenant-config.ts";
 import { getSessionSecret, openSession, SESSION_COOKIE_NAME } from "./session-crypto.ts";
 import type { BffSession } from "./session-crypto.ts";
 
-/**
- * Short-lived realtime credentials handed to the browser.
- *
- * Everything here is derived from the sealed `bff_session` cookie — never from a request query
- * string or header — so a caller cannot ask for another tenant's stream ticket. The `edgeJwt`
- * inside the cookie is already tenant-scoped and is what MediaMTX's `read` auth check validates.
- *
- * Written against the standard `Request`/`Response` API so it can be unit tested with
- * `node --test`; `app/api/realtime/ticket/route.ts` is the thin Next.js adapter.
- */
+export interface IceServer {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
 
 export interface RealtimeTicket {
-  /** Tenant the ticket belongs to. Doubles as the MediaMTX path. */
   systemId: string;
-  /** Absolute WHEP endpoint, e.g. `https://cam.example.com/sys-001/whep`. */
   webrtcWhepUrl: string;
-  /** Backend-issued JWT; sent as `Authorization: Bearer` to the WHEP endpoint. */
   streamToken: string;
-  /** MQTT-over-WebSockets broker URL, or `""` when live updates are not configured. */
   mqttWsUrl: string;
   mqttUsername: string;
   mqttPassword: string;
+  iceServers: IceServer[];
 }
 
 export class RealtimeNotConfiguredError extends Error {
@@ -34,100 +27,110 @@ export class RealtimeNotConfiguredError extends Error {
   }
 }
 
-/**
- * Environment bag accepted by the helpers below. Deliberately narrower than `NodeJS.ProcessEnv`:
- * Next.js augments that type with a required `NODE_ENV`, which makes plain object literals in tests
- * fail to typecheck.
- */
 export type RealtimeEnv = Readonly<Record<string, string | undefined>>;
 
-function trimTrailingSlashes(value: string): string {
-  return value.trim().replace(/\/+$/, "");
-}
+const STUN_ICE_SERVER: IceServer = { urls: ["stun:stun.cloudflare.com:3478"] };
 
-/**
- * Public MediaMTX origin. `MEDIAMTX_PUBLIC_URL` is the server-side name; `NEXT_PUBLIC_MEDIAMTX_URL`
- * is accepted as a fallback so a single variable can serve both build-time and runtime consumers.
- */
-export function getMediaMtxPublicUrl(env: RealtimeEnv = process.env): string | null {
-  const raw = trimTrailingSlashes(env.MEDIAMTX_PUBLIC_URL ?? env.NEXT_PUBLIC_MEDIAMTX_URL ?? "");
-
-  return raw.length > 0 ? raw : null;
-}
-
-export function getMqttWsUrl(env: RealtimeEnv = process.env): string | null {
-  const raw = trimTrailingSlashes(env.MQTT_PUBLIC_WS_URL ?? "");
-
-  return raw.length > 0 ? raw : null;
-}
-
-/**
- * Builds the WHEP URL for a tenant. MediaMTX maps each publisher's path to the same name, so the
- * path segment must be the *verified* `systemId` and nothing else.
- */
 export function buildWhepUrl(publicUrl: string, systemId: string): string {
   if (!isValidSystemId(systemId)) {
     throw new RealtimeNotConfiguredError(`Invalid camera system id '${systemId}'.`);
   }
-
-  return `${trimTrailingSlashes(publicUrl)}/${systemId}/whep`;
+  return `${publicUrl.trim().replace(/\/+$/, "")}/${systemId}/whep`;
 }
 
-/**
- * Assembles the ticket for a verified session. Throws {@link RealtimeNotConfiguredError} when the
- * public MediaMTX URL is missing — the dashboard then falls back to the MJPEG stream instead of
- * showing a broken WebRTC player.
- */
-export function buildRealtimeTicket(
-  session: BffSession,
-  env: RealtimeEnv = process.env,
-): RealtimeTicket {
-  const mediaMtxUrl = getMediaMtxPublicUrl(env);
+async function turnIceServers(
+  env: RealtimeEnv,
+  fetchImpl: typeof fetch,
+): Promise<IceServer[]> {
+  const keyId = env.CLOUDFLARE_TURN_KEY_ID?.trim();
+  const apiToken = env.CLOUDFLARE_TURN_API_TOKEN?.trim();
+  if (!keyId || !apiToken) return [];
 
-  if (!mediaMtxUrl) {
+  let response: Response;
+  try {
+    response = await fetchImpl(
+      `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ttl: 3600 }),
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+  } catch {
+    throw new RealtimeNotConfiguredError("Could not obtain optional TURN credentials.");
+  }
+  if (!response.ok) {
     throw new RealtimeNotConfiguredError(
-      "WebRTC is not configured. Set MEDIAMTX_PUBLIC_URL (or NEXT_PUBLIC_MEDIAMTX_URL).",
+      `Cloudflare TURN credential generation failed (HTTP ${response.status}).`,
     );
   }
 
-  const mqttWsUrl = getMqttWsUrl(env) ?? "";
+  const body = (await response.json()) as { iceServers?: unknown };
+  if (!Array.isArray(body.iceServers)) {
+    throw new RealtimeNotConfiguredError("Cloudflare TURN returned invalid ICE server data.");
+  }
+  return body.iceServers.filter((server): server is IceServer => {
+    if (typeof server !== "object" || server === null) return false;
+    const candidate = server as {
+      urls?: unknown;
+      username?: unknown;
+      credential?: unknown;
+    };
+    const validUrls =
+      typeof candidate.urls === "string" ||
+      (Array.isArray(candidate.urls) &&
+        candidate.urls.every((url: unknown) => typeof url === "string"));
+    return (
+      validUrls &&
+      (candidate.username === undefined || typeof candidate.username === "string") &&
+      (candidate.credential === undefined || typeof candidate.credential === "string")
+    );
+  });
+}
 
+export async function buildRealtimeTicket(
+  session: BffSession,
+  tenant: Awaited<ReturnType<typeof getTenantConfig>>,
+  env: RealtimeEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RealtimeTicket> {
+  if (!tenant.mediamtxUrl) {
+    throw new RealtimeNotConfiguredError("MediaMTX is not configured for this camera system.");
+  }
+  const iceServers = [STUN_ICE_SERVER, ...(await turnIceServers(env, fetchImpl))];
   return {
     systemId: session.systemId,
-    webrtcWhepUrl: buildWhepUrl(mediaMtxUrl, session.systemId),
+    webrtcWhepUrl: buildWhepUrl(tenant.mediamtxUrl, session.systemId),
     streamToken: session.edgeJwt,
-    mqttWsUrl,
-    // Empty when live updates are not configured; the dashboard then keeps its polling queries.
-    mqttUsername: mqttWsUrl ? (env.MQTT_PUBLIC_USER ?? env.MQTT_CLIENT_USER ?? "dashboard").trim() : "",
-    mqttPassword: mqttWsUrl ? (env.MQTT_PUBLIC_PASS ?? env.MQTT_CLIENT_PASS ?? "").trim() : "",
+    mqttWsUrl: tenant.mqttWsUrl ?? "",
+    mqttUsername: tenant.mqttWsUrl ? tenant.mqttUsername : "",
+    mqttPassword: tenant.mqttWsUrl ? tenant.mqttPassword : "",
+    iceServers,
   };
 }
 
-function jsonResponse(
-  body: Record<string, unknown>,
-  status: number,
-  headers: Record<string, string> = {},
-): Response {
+function jsonResponse(body: Record<string, unknown>, status: number): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "Content-Type": "application/problem+json",
       "Cache-Control": "no-store",
-      ...headers,
     },
   });
 }
 
-/**
- * `GET /api/realtime/ticket` — resolves the sealed cookie and returns the tenant's realtime
- * credentials. Served by the BFF itself (not proxied), so the backend never sees this route.
- */
-export function handleRealtimeTicket(request: Request): Response {
-  const cookieHeader = request.headers.get("cookie");
-  const sealed = readCookie(cookieHeader, SESSION_COOKIE_NAME);
-
+export async function handleRealtimeTicket(
+  request: Request,
+  env: RealtimeEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Response> {
+  const sealed = readCookie(request.headers.get("cookie"), SESSION_COOKIE_NAME);
   let session: BffSession | null = null;
-
   if (sealed) {
     try {
       session = openSession(sealed, getSessionSecret());
@@ -135,43 +138,24 @@ export function handleRealtimeTicket(request: Request): Response {
       session = null;
     }
   }
-
   if (!session) {
-    return jsonResponse(
-      {
-        title: "Unauthorized",
-        status: 401,
-        detail: "Please sign in to continue.",
-      },
-      401,
-    );
+    return jsonResponse({ title: "Unauthorized", status: 401, detail: "Please sign in to continue." }, 401);
   }
-
-  let ticket: RealtimeTicket;
 
   try {
-    ticket = buildRealtimeTicket(session);
+    const tenant = await getTenantConfig(session.systemId, { env, fetchImpl });
+    const ticket = await buildRealtimeTicket(session, tenant, env, fetchImpl);
+    return new Response(JSON.stringify(ticket), {
+      status: 200,
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    });
   } catch (error) {
-    if (error instanceof RealtimeNotConfiguredError) {
-      return jsonResponse(
-        {
-          title: "Realtime unavailable",
-          status: 503,
-          detail: error.message,
-        },
-        503,
-      );
+    if (error instanceof TenantConfigNotFoundError) {
+      return jsonResponse({ title: "Realtime unavailable", status: 503, detail: "This camera system is not registered." }, 503);
     }
-
+    if (error instanceof TenantConfigUnavailableError || error instanceof RealtimeNotConfiguredError) {
+      return jsonResponse({ title: "Realtime unavailable", status: 503, detail: error.message }, 503);
+    }
     throw error;
   }
-
-  return new Response(JSON.stringify(ticket), {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json",
-      // Contains a bearer token and broker credentials: never cache, never store.
-      "Cache-Control": "no-store",
-    },
-  });
 }

@@ -19,10 +19,9 @@ Picamera2
 - Raspberry Pi 5 with a supported Camera Module and Raspberry Pi OS 64-bit (Bookworm or newer).
 - Python 3.11+.
 - A reachable backend and a camera API key (`PiAuth__Systems__<systemId>`/`PiDevices`).
-  The compose stack publishes no backend host port, so the Pi reaches it over the Tailscale
-  sidecar: `BACKEND_URL=http://security-camera-backend:8080` (see the root README, "Reaching the
-  backend from the Raspberry Pi"). A plain LAN IP only works when you run the backend yourself
-  with `dotnet run`.
+  The Compose stack publishes the backend on the edge server's LAN interface. Use the generated
+  `BACKEND_URL=http://<edge-lan-ip>:8080`; the Pi and ESP32 communicate with the edge over the
+  local network, not through the public Cloudflare hostname.
 - No cloud SDK, face recognition or inbound listener is used.
 
 ## Install
@@ -53,7 +52,7 @@ Copy `.env.example` to `.env` and edit it:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BACKEND_URL` | required | Backend origin, for example `http://security-camera-backend:8080` (Tailscale sidecar) or `http://192.168.1.10:8080` for a locally run backend; no trailing `/api` |
+| `BACKEND_URL` | required | Backend origin on the edge LAN, for example `http://192.168.1.10:8080`; no trailing `/api` |
 | `API_KEY` | required | Camera kit key, sent as `X-Api-Key`; never logged |
 | `MOTION_MIN_AREA` | `1500` | Largest contour area in the internal 320x180 motion image that counts as motion |
 | `COOLDOWN_SECONDS` | `8` | Motion is ignored for this long after a trigger |
@@ -189,7 +188,7 @@ ffmpeg's own output) and a `hint` naming the cause:
 
 | `hint` / `ffmpeg_stderr` | Fix |
 |---|---|
-| `MediaMTX rejected the publish (401)` | `API_KEY` in `pi.env` is not the backend's key for this `SYSTEM_ID`. With `scripts/init_env.py`, re-run it (it keeps them in sync) and re-push with `--push-pi`. Also confirm `compose.yaml` forwards `PiAuth__Systems__<id>` for systems other than `sys-001`/`sys-002`. |
+| `MediaMTX rejected the publish (401)` | `API_KEY` in `pi.env` is not the backend's key for this `SYSTEM_ID`. Re-run `scripts/init_env.py` (it keeps them in sync) and re-push with `--push-pi`. |
 | `MediaMTX is not reachable at RTSP_HOST:RTSP_PORT` | Wrong `RTSP_HOST` (the Docker host's LAN address, not `localhost` from the Pi), or port 8554 not reachable. `nc -vz <host> 8554` from the Pi. |
 | `ffmpeg cannot use the configured encoder` | `STREAM_FFMPEG_ENCODER` is missing from this ffmpeg build; it now falls back to `libx264` automatically. |
 | `ffmpeg exited without a message` | Reproduce by hand with the same `STREAM_*`/`RTSP_*` values, `loglevel error` replaced with `-loglevel verbose`. |
@@ -198,9 +197,11 @@ ffmpeg's own output) and a `hint` naming the cause:
 is used (higher CPU, still fine at 720p15 on a Pi 5). Check what your build offers with
 `ffmpeg -hide_banner -encoders | grep h264`.
 
-**ffmpeg is running but the dashboard stays black** — the publish side works, so look at the read
-side: MediaMTX must be reachable from the browser (`MEDIAMTX_PUBLIC_URL` / WebRTC port 8889 and
-UDP 8189), and read auth must pass for the `dashboard` MQTT/MediaMTX client in `.env`.
+**ffmpeg is running but the dashboard stays black** — the publish side works, so check that the
+site's `sys-XXX-cam.<domain>` hostname reaches MediaMTX over Cloudflare Tunnel and that the
+read token matches the tenant. WHEP signaling uses HTTPS; UDP ICE is not carried through the
+tunnel, so WebRTC may fall back to the authenticated MJPEG endpoint when NAT/firewall traversal
+fails.
 
 ## Tests
 

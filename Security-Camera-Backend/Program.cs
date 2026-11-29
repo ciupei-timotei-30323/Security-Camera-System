@@ -91,6 +91,14 @@ try
     
     // Strongly-typed configuration
     builder.Services.Configure<PiAuthOptions>(builder.Configuration.GetSection(PiAuthOptions.SectionName));
+    builder.Services.PostConfigure<PiAuthOptions>(options =>
+    {
+        if (!string.IsNullOrWhiteSpace(options.AlertTerminalApiKey)
+            && !string.IsNullOrWhiteSpace(options.NodeSystemId))
+        {
+            options.AlertTerminalSystems.TryAdd(options.NodeSystemId, options.AlertTerminalApiKey);
+        }
+    });
     builder.Services.Configure<StorageOptions>(builder.Configuration.GetSection(StorageOptions.SectionName));
     builder.Services.Configure<CvServiceOptions>(builder.Configuration.GetSection(CvServiceOptions.SectionName));
     builder.Services.Configure<AdminOptions>(builder.Configuration.GetSection(AdminOptions.SectionName));

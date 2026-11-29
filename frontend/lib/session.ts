@@ -3,18 +3,21 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import type { AuthUser } from "@/lib/types";
 import {
-  getSessionSecret,
   openSession,
   sealSession,
   SESSION_COOKIE_NAME,
   type BffSession,
 } from "@/lib/session-crypto";
+import { getSessionSecret } from "@/lib/session-config";
 import {
-  getDefaultBackendUrl,
-  getEdgeBackends,
+  getCloudflareAccessHeaders,
   isRequestOriginAllowed,
-  resolveBackendUrl,
 } from "@/lib/edge-router";
+import {
+  getTenantConfig,
+  TenantConfigNotFoundError,
+  TenantConfigUnavailableError,
+} from "@/lib/tenant-config";
 
 export { sealSession, openSession, getSessionSecret, SESSION_COOKIE_NAME };
 export {
@@ -34,9 +37,7 @@ export type { BffSession };
  * Fail-fast startup check. Called from `instrumentation.ts` so a production deployment without a
  * strong `BFF_SESSION_SECRET` refuses to serve traffic instead of silently issuing weak cookies.
  */
-export function assertSessionSecretConfigured(): void {
-  getSessionSecret();
-}
+export { assertSessionSecretConfigured } from "@/lib/session-startup";
 
 /**
  * Reads and unseals the session cookie. Returns `null` for a missing, expired, tampered or
@@ -79,11 +80,14 @@ export async function getSessionSystemId(): Promise<string | null> {
   return session?.systemId ?? null;
 }
 
-function backendUrlForProfile(session: BffSession): string | null {
+async function backendConfigForProfile(session: BffSession) {
   try {
-    return resolveBackendUrl(session.systemId);
-  } catch {
-    return null;
+    return await getTenantConfig(session.systemId);
+  } catch (error) {
+    if (error instanceof TenantConfigNotFoundError || error instanceof TenantConfigUnavailableError) {
+      throw new Error(`Tenant routing unavailable: ${error.message}`);
+    }
+    throw error;
   }
 }
 
@@ -98,28 +102,21 @@ export const getProfile = cache(async (): Promise<AuthUser | null> => {
     return null;
   }
 
-  const backendUrl = backendUrlForProfile(session);
-
-  if (!backendUrl) {
-    throw new Error(
-      `No private backend is configured for camera system '${session.systemId}'. ` +
-        "Check EDGE_BACKENDS_JSON / BACKEND_URL.",
-    );
-  }
+  const tenant = await backendConfigForProfile(session);
+  const headers = getCloudflareAccessHeaders();
+  headers.set("Accept", "application/json");
+  headers.set("Authorization", `Bearer ${session.edgeJwt}`);
 
   let response: Response;
 
   try {
-    response = await fetch(`${backendUrl}/api/auth/me`, {
-      headers: {
-        Accept: "application/json",
-        Authorization: `Bearer ${session.edgeJwt}`,
-      },
+    response = await fetch(`${tenant.backendUrl}/api/auth/me`, {
+      headers,
       cache: "no-store",
       signal: AbortSignal.timeout(8000),
     });
   } catch {
-    throw new Error("The camera backend is unreachable. Check BACKEND_URL and try again.");
+    throw new Error("The camera backend is unreachable.");
   }
 
   if (response.status === 401) {
@@ -155,7 +152,10 @@ export async function requireAdmin(): Promise<AuthUser> {
 
 /** True when at least one private backend target is configured. */
 export function hasBackendConfigured(): boolean {
-  return getDefaultBackendUrl() !== null || Object.keys(getEdgeBackends()).length > 0;
+  return Boolean(
+    process.env.EXTERNAL_AUTH_URL?.trim() &&
+      process.env.TENANT_CONFIG_READ_SECRET?.trim(),
+  );
 }
 
 /**

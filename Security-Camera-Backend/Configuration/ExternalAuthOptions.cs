@@ -17,7 +17,7 @@ public sealed class ExternalAuthOptions
     /// </summary>
     public bool UseStub { get; set; }
 
-    public string BaseUrl { get; set; } = "http://external-auth-service:3001";
+    public string BaseUrl { get; set; } = string.Empty;
 
     public int TimeoutSeconds { get; set; } = 10;
 

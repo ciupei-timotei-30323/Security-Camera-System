@@ -80,7 +80,7 @@ export function LoginForm({
       if (requestError instanceof ApiError && requestError.code === "SYSTEM_ID_REQUIRED") {
         setSystemIdRequired(true);
         setError(
-          "This username exists on more than one camera system. Enter your Camera System ID to continue.",
+          "Local accounts must include their Camera System ID. Enter it to continue.",
         );
       } else if (requestError instanceof ApiError) {
         setError(
@@ -203,8 +203,7 @@ export function LoginForm({
                 />
                 <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
                   <LockKeyholeIcon className="mt-0.5 size-3.5 shrink-0" />
-                  This username belongs to more than one system. The system ID selects which
-                  camera system you manage.
+                  The system ID selects the camera system that authenticates this local account.
                 </p>
               </div>
             )}

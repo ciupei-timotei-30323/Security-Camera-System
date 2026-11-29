@@ -33,11 +33,10 @@
 // GET /api/device/status when the broker is unreachable. The endpoint needs the terminal's API key
 // in the X-Api-Key header; the backend resolves the tenant from that key.
 //
-// Unlike MQTT, the backend publishes NO host port in the compose stack, so point this at the
-// Tailscale sidecar name when the terminal is on the tailnet. A LAN address only works when you run
-// the backend yourself with `dotnet run` (see the root README).
+// The customer edge stack publishes this listener on the local LAN; the technician generator
+// replaces this address with the edge server's configured LAN address.
 #define FALLBACK_ENABLED true
-#define FALLBACK_STATUS_URL "http://security-camera-backend:8080/api/device/status"
+#define FALLBACK_STATUS_URL "http://192.168.1.10:8080/api/device/status"
 #define FALLBACK_API_KEY "change-me-to-the-alert-terminal-api-key"
 #define FALLBACK_POLL_INTERVAL_MS 15000
 

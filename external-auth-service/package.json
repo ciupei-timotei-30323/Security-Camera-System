@@ -12,6 +12,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/src/node.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
     "seed": "tsx scripts/seed.ts",
     "cf:dev": "wrangler dev",
     "cf:deploy": "wrangler deploy"

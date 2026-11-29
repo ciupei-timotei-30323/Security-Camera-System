@@ -3,10 +3,8 @@
 
 Generates and keeps in sync:
 
-    .env                              compose.yaml: backend, mosquitto, mediamtx,
-                                      external-auth-service, tailscale sidecar
-    external-auth-service/.env        shares INTERNAL_API_SECRET and NEON_DB_URL
-    frontend/.env.local               local `next dev`; shares BFF_SESSION_SECRET
+    .env                              customer edge Compose stack and local PostgreSQL
+    frontend/.env.local               local `next dev`; BFF/Worker connection settings
     dist/devices/<systemId>/pi.env    Security-Camera-Pi settings
     dist/devices/<systemId>/config.h  esp32-alert-terminal config (X-Api-Key, MQTT, Wi-Fi)
 
@@ -18,12 +16,13 @@ Design rules (see Security-Camera-Backend/Services/Security/ProductionSecretVali
   base64url-encoded, so it can never collide with the repository's `dev-*`,
   `factory-pass-*` or `change-me*` placeholders that make the backend refuse to boot
   outside Development.
-* `--rotate` regenerates every secret (JWT, BFF session key, internal API secret,
-  MQTT passwords, per-system Pi / alert-terminal keys, factory-admin seed passwords)
-  and prints the follow-up actions, notably recreating the mosquitto volume.
-* Only values that cannot be generated are prompted for: NEON_DB_URL, TS_AUTHKEY,
-  the public MediaMTX / MQTT-WebSocket URLs, the LAN address used by the Pi and the
-  ESP32, plus Wi-Fi credentials. A prompt is skipped when a usable value already
+* `--rotate` regenerates edge secrets (JWT, BFF session key, internal API secret, MQTT
+  passwords, Pi / alert-terminal keys); with `--provision`, it also rotates the
+  technician-stored factory-admin password.
+* Neon and Cloudflare administrator credentials are never written to edge files. The optional
+  `--provision` workflow reads them from the technician's process environment.
+* Only values that cannot be generated are prompted for: external-auth Worker URL, LAN address,
+  Wi-Fi credentials, and the dashboard URL. A prompt is skipped when a usable value already
   exists, and `--non-interactive` never prompts.
 * Remote/device actions stay opt-in: `--push-pi user@host --system <id>` and
   `--flash-esp32 --system <id>`.
@@ -34,7 +33,7 @@ Standard library only; Python 3.9+.
 
 Examples:
     scripts/init_env.py
-    scripts/init_env.py --systems sys-001,sys-002
+    scripts/init_env.py --systems sys-001 --provision
     scripts/init_env.py --non-interactive
     scripts/init_env.py --rotate
     scripts/init_env.py --check
@@ -47,6 +46,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import getpass
+import json
 import os
 import re
 import secrets
@@ -56,19 +56,18 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 # ---------------------------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------------------------
 
 DEFAULT_SYSTEMS = "sys-001"
-# The backend maps the legacy `PiAuth__ApiKey` to `PiAuth__DefaultSystemId`, whose own default is
-# sys-001. Keep the legacy key on that tenant unless the operator pinned a different one.
-DEFAULT_LEGACY_SYSTEM = "sys-001"
 
-# Mirrors frontend/lib/edge-router.ts:SYSTEM_ID_PATTERN, so a generated id is always usable as a
-# MediaMTX path and as an EDGE_BACKENDS_JSON key.
+# Mirrors frontend/lib/edge-router.ts:SYSTEM_ID_PATTERN, so a generated id is usable as a
+# MediaMTX path and tenant registry key.
 SYSTEM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 # .NET configuration keys carry `__` and often a hyphenated system id (`PiAuth__Systems__sys-001`),
 # so the key pattern has to accept `-` and `.` beyond the POSIX shell set.
@@ -92,28 +91,26 @@ FORBIDDEN_EXACT = (
     "cam-0000-dev1",
     "your-ssid",
     "your-wifi-password",
+    "https://external-auth.example.workers.dev",
 )
 
 # Any child of ExternalAuth:StubAccounts makes the backend refuse to start outside Development.
 FORBIDDEN_KEY_PREFIXES = ("ExternalAuth__StubAccounts__", "ExternalAuth__StubAccounts:")
 
-DEFAULT_TS_HOSTNAME = "security-camera-backend"
 DEFAULT_LAN_HOST = "192.168.1.10"
 DEFAULT_BACKEND_PORT = 8080
 DEFAULT_RTSP_PORT = 8554
-DEFAULT_LOCAL_BACKEND = "http://localhost:8080"
-DEFAULT_LOCAL_EXTERNAL_AUTH = "http://localhost:3001"
-DEFAULT_MEDIAMTX_PUBLIC = "http://localhost:8889"
-DEFAULT_MQTT_WS_PUBLIC = "ws://localhost:9001"
+DEFAULT_LOCAL_EXTERNAL_AUTH = ""
 # mosquitto/acl hard-codes these two usernames, so they are not configurable.
 DEFAULT_MQTT_BACKEND_USER = "backend"
 DEFAULT_MQTT_CLIENT_USER = "dashboard"
 
 MOSQUITTO_VOLUME = "security-camera-mosquitto-data"
+POSTGRES_VOLUME = "security-camera-postgres-data"
 DEFAULT_PI_SERVICE = "security-camera-pi"
-# external-auth-service/scripts/seed.ts always seeds these two factory kits, so their backend
-# keys and seed passwords are managed even when the operator only asked for one system.
-SEEDED_SYSTEMS = ("sys-001", "sys-002")
+DEFAULT_TUNNEL_API_SERVICE = "http://security-camera-backend:8080"
+DEFAULT_TUNNEL_CAMERA_SERVICE = "http://mediamtx:8889"
+DEFAULT_TUNNEL_MQTT_SERVICE = "http://mosquitto:9001"
 
 # String-valued defines this script owns in esp32-alert-terminal/include/config.h.
 CONFIG_H_STRING_DEFINES = (
@@ -225,33 +222,60 @@ def is_forbidden_value(value: str | None) -> bool:
     return any(lowered.startswith(prefix) for prefix in FORBIDDEN_PREFIXES)
 
 
-# Substrings that only ever appear in the sample connection strings shipped by .env.example:
-# `postgresql://user:password@ep-xxxx...` and `Host=ep-xxxx;...;Password=change-me;`.
-# `ep-xxxx` alone is not enough (real Neon hosts look like `ep-cool-name-12345.aws.neon.tech`),
-# so the markers stay specific to the placeholders.
-_DSN_PLACEHOLDER_MARKERS = (
-    "ep-xxxx",
-    "user:password@",
-    "password=change-me",
-    "password='change-me'",
-    "example.com",
-    "example.org",
-    "example.net",
-)
+def cloudflare_api(
+    token: str,
+    method: str,
+    path: str,
+    body: dict[str, object] | None = None,
+) -> object:
+    """Make one Cloudflare API request without exposing response bodies or credentials."""
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    request = Request(
+        f"https://api.cloudflare.com/client/v4{path}",
+        data=data,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "security-camera-provisioner/1.0",
+        },
+        method=method,
+    )
+    try:
+        with urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        raise RuntimeError(f"Cloudflare API request failed with HTTP {exc.code}") from None
+    except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Cloudflare API request failed") from None
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        raise RuntimeError("Cloudflare API rejected the request")
+    return payload.get("result")
 
 
-def is_placeholder_dsn(value: str | None) -> bool:
-    """True when a URL/connection string is one of the repository's sample DSNs.
-
-    A whole-value prefix check cannot see a `change-me` password embedded in
-    `Host=...;Password=change-me;`, which is exactly how `.env.example` ships `DB_URL`.
-    """
-    if not value or not value.strip():
-        return False
-    lowered = value.strip().lower()
-    if is_placeholder(lowered):
-        return True
-    return any(marker in lowered for marker in _DSN_PLACEHOLDER_MARKERS)
+def worker_provision_request(
+    worker_url: str,
+    secret: str,
+    payload: dict[str, object],
+) -> None:
+    """Send technician-only tenant data to the Worker without logging request contents."""
+    request = Request(
+        f"{worker_url.rstrip('/')}/api/internal/provision/tenant",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "X-Internal-Secret": secret,
+            "User-Agent": "security-camera-provisioner/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=30) as response:
+            if response.status != 200:
+                raise RuntimeError(f"Worker tenant provisioning failed with HTTP {response.status}")
+    except HTTPError as exc:
+        raise RuntimeError(f"Worker tenant provisioning failed with HTTP {exc.code}") from None
+    except (URLError, TimeoutError) as exc:
+        raise RuntimeError("Worker tenant provisioning request failed") from None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -395,71 +419,6 @@ def write_secret_file(path: Path, text: str, mode: int = 0o600) -> None:
 # Derivations
 # ---------------------------------------------------------------------------------------------
 
-_SSL_MODES = {
-    "disable": "Disable",
-    "allow": "Prefer",
-    "prefer": "Prefer",
-    "require": "VerifyFull",
-    "verify-ca": "VerifyCA",
-    "verify-full": "VerifyFull",
-}
-_CHANNEL_BINDING = {"disable": "Disable", "prefer": "Prefer", "require": "Require"}
-
-
-def _npgsql_quote(value: str) -> str:
-    if value and not re.search(r"[;'\"=\s]", value):
-        return value
-    return "'" + value.replace("'", "''") + "'"
-
-
-def npgsql_connection_string(postgres_url: str) -> str:
-    """Translate a `postgresql://` URL into the Npgsql connection string DB_URL expects.
-
-    Neon's URL parameters map onto Npgsql's enums: `sslmode=require` becomes `SSL Mode=VerifyFull`
-    (Npgsql's "require" means "encrypt but do not validate"), and `channel_binding=require` is
-    carried over so the server-side SCRAM binding keeps working.
-    """
-    parts = urlsplit(postgres_url.strip())
-    if parts.scheme not in ("postgres", "postgresql"):
-        raise ValueError(
-            f"NEON_DB_URL must start with postgresql:// (got scheme {parts.scheme!r})"
-        )
-    if not parts.hostname:
-        raise ValueError("NEON_DB_URL has no host")
-
-    query = parse_qs(parts.query)
-    ssl_mode = _SSL_MODES.get((query.get("sslmode") or ["require"])[0].lower(), "VerifyFull")
-    channel_binding = _CHANNEL_BINDING.get(
-        (query.get("channel_binding") or ["require"])[0].lower(), "Require"
-    )
-
-    fields: list[tuple[str, str]] = [("Host", parts.hostname)]
-    if parts.port:
-        fields.append(("Port", str(parts.port)))
-    fields.append(("Database", unquote(parts.path.lstrip("/")) or "neondb"))
-    if parts.username:
-        fields.append(("Username", unquote(parts.username)))
-    if parts.password:
-        fields.append(("Password", unquote(parts.password)))
-    fields.append(("SSL Mode", ssl_mode))
-    fields.append(("Channel Binding", channel_binding))
-
-    return "; ".join(f"{name}={_npgsql_quote(value)}" for name, value in fields) + ";"
-
-
-def url_host(url: str | None) -> str | None:
-    """Hostname of a URL, or None when empty/invalid/loopback."""
-    if not url or not url.strip():
-        return None
-    try:
-        host = urlsplit(url.strip()).hostname
-    except ValueError:
-        return None
-    if not host or host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
-        return None
-    return host
-
-
 def strip_template_preamble(text: str) -> str:
     """Drop the example file's "copy me into include/" instructions from a generated config."""
     lines = text.splitlines(keepends=True)
@@ -502,6 +461,7 @@ class Options:
     lan_host: str | None
     wifi_ssid: str | None
     wifi_password: str | None
+    provision: bool = False
 
 
 @dataclass
@@ -519,8 +479,8 @@ class Provisioner:
         self.report = Report()
 
         self.root_env = EnvFile(self.root / ".env")
-        self.auth_env = EnvFile(self.root / "external-auth-service" / ".env")
         self.frontend_env = EnvFile(self.root / "frontend" / ".env.local")
+        self.technician_env: EnvFile | None = None
         self.dist_dir = self.root / "dist" / "devices"
         self.pi_envs = {
             system: EnvFile(self.dist_dir / system / "pi.env") for system in options.systems
@@ -602,14 +562,11 @@ class Provisioner:
     ) -> str:
         """Resolve a value that cannot be generated.
 
-        Order: the value already in the file, then the process environment (so CI can supply
-        `NEON_DB_URL=... scripts/init_env.py --non-interactive`), then a prompt whose default is
+        Order: the value already in the file, then the process environment, then a prompt whose default is
         `default`.
 
-        An explicitly empty value in the file is preserved: for `MEDIAMTX_PUBLIC_URL`,
-        `MQTT_PUBLIC_WS_URL` and `TS_AUTHKEY` empty is a deliberate "disabled" (the dashboard
-        keeps its fallbacks), so silently substituting the localhost default would enable a
-        feature the operator turned off.
+        An explicitly empty value in the file is preserved so an operator can deliberately disable
+        an optional feature rather than silently enabling it.
         """
         existing = env.get(key)
         if existing is not None:
@@ -626,18 +583,19 @@ class Provisioner:
     # -- orchestration -----------------------------------------------------------------------
     def run(self) -> None:
         self.provision_root_env()
-        self.provision_external_auth_env()
         self.provision_frontend_env()
         for system in self.o.systems:
             self.provision_pi_env(system)
             self.provision_config_header(system)
+        if self.o.provision:
+            self.provision_remote(self.o.systems[0])
 
     def write_all(self) -> None:
         for env in (
             self.root_env,
-            self.auth_env,
             self.frontend_env,
             *self.pi_envs.values(),
+            *([self.technician_env] if self.technician_env is not None else []),
         ):
             write_secret_file(env.path, env.to_text())
             self.remember(env.path)
@@ -659,6 +617,309 @@ class Provisioner:
         return value
 
     @staticmethod
+    def required_environment(name: str) -> str:
+        value = os.environ.get(name, "").strip()
+        if not value:
+            die(f"{name} must be set in the technician's environment")
+        return value
+
+    def persist_technician_env(self) -> None:
+        if self.technician_env is None:
+            return
+        write_secret_file(self.technician_env.path, self.technician_env.to_text())
+        self.remember(self.technician_env.path)
+
+    @staticmethod
+    def cloudflare_result_object(result: object, action: str) -> dict[str, object]:
+        if not isinstance(result, dict):
+            raise RuntimeError(f"Cloudflare {action} returned an invalid response")
+        return result
+
+    @staticmethod
+    def cloudflare_result_list(result: object, action: str) -> list[dict[str, object]]:
+        if not isinstance(result, list) or any(not isinstance(item, dict) for item in result):
+            raise RuntimeError(f"Cloudflare {action} returned an invalid response")
+        return result
+
+    def provision_remote(self, system: str) -> None:
+        """Create per-site Cloudflare ingress and register its public tenant endpoints."""
+        api_token = self.required_environment("CLOUDFLARE_API_TOKEN")
+        account_id = self.required_environment("CLOUDFLARE_ACCOUNT_ID")
+        zone_id = self.required_environment("CLOUDFLARE_ZONE_ID")
+        domain = self.required_environment("PUBLIC_DOMAIN").strip(".").lower()
+        provisioning_secret = self.required_environment("PROVISIONING_API_SECRET")
+        read_secret = self.required_environment("TENANT_CONFIG_READ_SECRET")
+        worker_url = self.root_env.get("EXTERNAL_AUTH_URL") or ""
+        try:
+            worker_parts = urlsplit(worker_url)
+        except ValueError:
+            die("EXTERNAL_AUTH_URL must be the deployed HTTPS external-auth Worker URL")
+        if (
+            worker_parts.scheme != "https"
+            or not worker_parts.hostname
+            or worker_parts.hostname.lower() == "localhost"
+            or worker_parts.username is not None
+            or worker_parts.password is not None
+            or "example.workers.dev" in worker_url
+            or worker_parts.path not in ("", "/")
+        ):
+            die("EXTERNAL_AUTH_URL must be the deployed HTTPS external-auth Worker URL")
+        labels = domain.split(".")
+        if (
+            len(labels) < 2
+            or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in labels
+            )
+        ):
+            die("PUBLIC_DOMAIN must be a DNS domain name without a wildcard or URL scheme")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", account_id) or not re.fullmatch(
+            r"[A-Za-z0-9_-]+", zone_id
+        ):
+            die("CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_ZONE_ID must be API identifiers")
+
+        technician_path = self.root / "dist" / "provisioning" / system / "technician.env"
+        self.technician_env = EnvFile(technician_path)
+        tech = self.technician_env
+        admin_username = f"cam_admin_{system}"
+        admin_password = self.secret(tech, "FACTORY_ADMIN_PASSWORD", new_secret)
+        tech.set("FACTORY_ADMIN_USERNAME", admin_username)
+        tech.set("FACTORY_ADMIN_PASSWORD", admin_password)
+        tech.set("SYSTEM_ID", system)
+        self.persist_technician_env()
+
+        api_host = f"{system}-api.{domain}"
+        camera_host = f"{system}-cam.{domain}"
+        mqtt_host = f"{system}-mqtt.{domain}"
+        hostnames = {
+            "backendUrl": f"https://{api_host}",
+            "mediamtxUrl": f"https://{camera_host}",
+            "mqttWsUrl": f"wss://{mqtt_host}/mqtt",
+        }
+
+        tunnel_id = self.root_env.get("CLOUDFLARE_TUNNEL_ID") or ""
+        if tunnel_id and not re.fullmatch(r"[A-Za-z0-9_-]+", tunnel_id):
+            die("CLOUDFLARE_TUNNEL_ID is invalid")
+        if not tunnel_id:
+            tunnels = self.cloudflare_result_list(
+                cloudflare_api(
+                    api_token,
+                    "GET",
+                    f"/accounts/{account_id}/cfd_tunnel?name={system}",
+                ),
+                "tunnel lookup",
+            )
+            tunnel = next((item for item in tunnels if item.get("name") == system), None)
+            if tunnel is None:
+                result = cloudflare_api(
+                    api_token,
+                    "POST",
+                    f"/accounts/{account_id}/cfd_tunnel",
+                    {"name": system, "config_src": "cloudflare"},
+                )
+                tunnel = self.cloudflare_result_object(result, "tunnel creation")
+            tunnel_id = str(tunnel.get("id") or "")
+            if not tunnel_id or not re.fullmatch(r"[A-Za-z0-9_-]+", tunnel_id):
+                raise RuntimeError("Cloudflare tunnel lookup or creation returned no tunnel id")
+            self.root_env.set("CLOUDFLARE_TUNNEL_ID", tunnel_id)
+            write_secret_file(self.root_env.path, self.root_env.to_text())
+            self.remember(self.root_env.path)
+
+        ingress = [
+            {"hostname": api_host, "service": DEFAULT_TUNNEL_API_SERVICE},
+            {"hostname": camera_host, "service": DEFAULT_TUNNEL_CAMERA_SERVICE},
+            {"hostname": mqtt_host, "service": DEFAULT_TUNNEL_MQTT_SERVICE},
+            {"service": "http_status:404"},
+        ]
+        cloudflare_api(
+            api_token,
+            "PUT",
+            f"/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations",
+            {"config": {"ingress": ingress}},
+        )
+
+        for hostname in (api_host, camera_host, mqtt_host):
+            query_name = hostname.replace(".", "%2E")
+            records = self.cloudflare_result_list(
+                cloudflare_api(
+                    api_token,
+                    "GET",
+                    f"/zones/{zone_id}/dns_records?type=CNAME&name={query_name}",
+                ),
+                "DNS lookup",
+            )
+            dns_record = {
+                "type": "CNAME",
+                "name": hostname,
+                "content": f"{tunnel_id}.cfargotunnel.com",
+                "proxied": True,
+                "ttl": 1,
+            }
+            if records:
+                record_id = str(records[0].get("id") or "")
+                if not record_id or not re.fullmatch(r"[A-Za-z0-9_-]+", record_id):
+                    raise RuntimeError("Cloudflare DNS lookup returned a record without an id")
+                cloudflare_api(
+                    api_token,
+                    "PUT",
+                    f"/zones/{zone_id}/dns_records/{record_id}",
+                    dns_record,
+                )
+            else:
+                cloudflare_api(api_token, "POST", f"/zones/{zone_id}/dns_records", dns_record)
+
+        tunnel_token = self.root_env.get("CLOUDFLARE_TUNNEL_TOKEN") or ""
+        if not tunnel_token:
+            tunnel_token_result = cloudflare_api(
+                api_token,
+                "GET",
+                f"/accounts/{account_id}/cfd_tunnel/{tunnel_id}/token",
+            )
+            if not isinstance(tunnel_token_result, str) or not tunnel_token_result:
+                raise RuntimeError("Cloudflare tunnel token response was empty or invalid")
+            tunnel_token = tunnel_token_result
+            self.root_env.set("CLOUDFLARE_TUNNEL_TOKEN", tunnel_token)
+            write_secret_file(self.root_env.path, self.root_env.to_text())
+            self.remember(self.root_env.path)
+
+        access_token_id = tech.get("CF_ACCESS_SERVICE_TOKEN_ID") or ""
+        access_client_id = tech.get("CF_ACCESS_CLIENT_ID") or ""
+        access_client_secret = tech.get("CF_ACCESS_CLIENT_SECRET") or ""
+        if not access_token_id:
+            service_token = self.cloudflare_result_object(
+                cloudflare_api(
+                    api_token,
+                    "POST",
+                    f"/accounts/{account_id}/access/service_tokens",
+                    {"name": f"security-camera-bff-{system}", "duration": "8760h"},
+                ),
+                "service-token creation",
+            )
+            access_token_id = str(service_token.get("id") or "")
+            access_client_id = str(service_token.get("client_id") or "")
+            access_client_secret = str(service_token.get("client_secret") or "")
+            if not (access_token_id and access_client_id and access_client_secret):
+                raise RuntimeError("Cloudflare service-token response was incomplete")
+            tech.set("CF_ACCESS_SERVICE_TOKEN_ID", access_token_id)
+            tech.set("CF_ACCESS_CLIENT_ID", access_client_id)
+            tech.set("CF_ACCESS_CLIENT_SECRET", access_client_secret)
+            self.persist_technician_env()
+        elif not (access_client_id and access_client_secret):
+            raise RuntimeError(
+                "Cloudflare Access service-token credentials are incomplete in technician.env"
+            )
+
+        apps = self.cloudflare_result_list(
+            cloudflare_api(
+                api_token,
+                "GET",
+                f"/accounts/{account_id}/access/apps?domain={api_host.replace('.', '%2E')}",
+            ),
+            "Access application lookup",
+        )
+        app = next((item for item in apps if item.get("domain") == api_host), None)
+        if app is None:
+            app = self.cloudflare_result_object(
+                cloudflare_api(
+                    api_token,
+                    "POST",
+                    f"/accounts/{account_id}/access/apps",
+                    {
+                        "name": f"Security Camera API {system}",
+                        "domain": api_host,
+                        "type": "self_hosted",
+                        "session_duration": "24h",
+                    },
+                ),
+                "Access application creation",
+            )
+        app_id = str(app.get("id") or "")
+        if not app_id or not re.fullmatch(r"[A-Za-z0-9_-]+", app_id):
+            raise RuntimeError("Cloudflare Access application response had no id")
+        policies = self.cloudflare_result_list(
+            cloudflare_api(
+                api_token,
+                "GET",
+                f"/accounts/{account_id}/access/apps/{app_id}/policies",
+            ),
+            "Access policy lookup",
+        )
+        service_token_policy = next(
+            (
+                policy
+                for policy in policies
+                if any(
+                    isinstance(item, dict)
+                    and (
+                        item.get("service_token") == access_token_id
+                        or (
+                            isinstance(item.get("service_token"), dict)
+                            and access_token_id
+                            in (
+                                item["service_token"].get("token_id"),
+                                item["service_token"].get("id"),
+                            )
+                        )
+                    )
+                    for item in (policy.get("include") or [])
+                )
+            ),
+            None,
+        )
+        policy_payload: dict[str, object] = {
+            "name": f"Vercel BFF {system}",
+            "decision": "non_identity",
+            "precedence": 1,
+            "include": [{"service_token": {"token_id": access_token_id}}],
+        }
+        if service_token_policy is None:
+            cloudflare_api(
+                api_token,
+                "POST",
+                f"/accounts/{account_id}/access/apps/{app_id}/policies",
+                policy_payload,
+            )
+        elif (
+            service_token_policy.get("decision") != "non_identity"
+            or service_token_policy.get("precedence") != 1
+            or service_token_policy.get("include") != policy_payload["include"]
+        ):
+            policy_id = str(service_token_policy.get("id") or "")
+            if not policy_id or not re.fullmatch(r"[A-Za-z0-9_-]+", policy_id):
+                raise RuntimeError("Cloudflare Access policy lookup returned no policy id")
+            cloudflare_api(
+                api_token,
+                "PUT",
+                f"/accounts/{account_id}/access/apps/{app_id}/policies/{policy_id}",
+                policy_payload,
+            )
+
+        self.root_env.set("CLOUDFLARE_TUNNEL_TOKEN", tunnel_token)
+        tech.set("CF_ACCESS_SERVICE_TOKEN_ID", access_token_id)
+        self.persist_technician_env()
+        self.frontend_env.set("CF_ACCESS_CLIENT_ID", access_client_id)
+        self.frontend_env.set("CF_ACCESS_CLIENT_SECRET", access_client_secret)
+        self.frontend_env.set("TENANT_CONFIG_READ_SECRET", read_secret)
+
+        pi_api_key = self.pi_key(system)
+        mqtt_username = self.root_env.get("MQTT_CLIENT_USER") or DEFAULT_MQTT_CLIENT_USER
+        mqtt_password = self.root_env.get("MQTT_CLIENT_PASS") or ""
+        provision_payload: dict[str, object] = {
+            "systemId": system,
+            "adminUsername": admin_username,
+            "adminPassword": admin_password,
+            "piApiKey": pi_api_key,
+            **hostnames,
+            "mqttUsername": mqtt_username,
+            "mqttPassword": mqtt_password,
+        }
+        worker_provision_request(worker_url, provisioning_secret, provision_payload)
+        self.report.notes.append(
+            f"Cloudflare tunnel and Access are configured for {system}; technician credentials "
+            f"are in {self.rel(technician_path)}."
+        )
+
+    @staticmethod
     def plain(env: EnvFile, key: str, default: str) -> str:
         existing = env.get(key)
         if existing is not None and not is_placeholder(existing):
@@ -670,186 +931,111 @@ class Provisioner:
     # ---- root .env -------------------------------------------------------------------------
     def provision_root_env(self) -> None:
         env = self.root_env
+        system = self.o.systems[0]
+        section_db = (
+            "# --- Local edge PostgreSQL ------------------------------------------------------\n"
+            "# Neon is used only by the cloud external-auth Worker; never store its credentials here."
+        )
+        section_auth = (
+            "# --- Per-site backend identity --------------------------------------------------\n"
+            "# This installation serves one systemId; use a separate stack for every customer."
+        )
 
-        S_DB = (
-            "# --- Database -------------------------------------------------------------------\n"
-            "# NEON_DB_URL feeds external-auth-service (serverless driver, postgresql:// URL).\n"
-            "# DB_URL is the Npgsql form the ASP.NET Core backend reads, derived from it.\n"
-            "# Both point at the same Neon database."
+        env.set("SYSTEM_ID", system, section=section_auth)
+        postgres_password = self.secret(env, "POSTGRES_PASSWORD", new_secret)
+        env.set("POSTGRES_PASSWORD", postgres_password, section=section_db)
+        db_url = (
+            "Host=postgres;Port=5432;Database=security_camera;Username=security_camera;"
+            f"Password={postgres_password};SSL Mode=Disable"
         )
-        S_AUTH = (
-            "# --- Backend authentication ------------------------------------------------------\n"
-            "# Validated at startup by ProductionSecretValidator: dev-*, factory-pass-* and\n"
-            "# change-me* values make the backend refuse to boot outside Development."
-        )
-        S_EXTERNAL = (
-            "# --- External factory-admin service ----------------------------------------------\n"
-            "# INTERNAL_API_SECRET must match external-auth-service/.env exactly."
-        )
-        S_BFF = (
-            "# --- Dashboard BFF ---------------------------------------------------------------\n"
-            "# Seals the bff_session cookie; must match frontend/.env.local."
-        )
-        S_MQTT = (
-            "# --- MQTT broker (mosquitto) -----------------------------------------------------\n"
-            "# mosquitto/entrypoint.sh seeds its passwd file from these on FIRST start. After a\n"
-            "# password change the volume must be recreated or the broker keeps the old hash:\n"
-            f"#   docker compose rm -sf mosquitto && docker volume rm {MOSQUITTO_VOLUME}"
-        )
-        S_REALTIME = (
-            "# --- Public browser endpoints (MediaMTX / MQTT over WebSockets) ------------------\n"
-            "# Empty = the dashboard keeps its MJPEG + polling fallbacks."
-        )
-        S_TAILSCALE = (
-            "# --- Tailscale sidecar -----------------------------------------------------------\n"
-            "# Opt in with: docker compose --profile tailscale up -d"
-        )
-        S_NET = "# --- Dashboard / network policy -------------------------------------------------"
+        env.set("DB_URL", db_url)
 
-        # 1. External values: kept when set, prompted only when missing.
-        neon = self.external(
-            env,
-            "NEON_DB_URL",
-            "NEON_DB_URL (postgresql:// URL used by external-auth-service)",
-            placeholder=is_placeholder_dsn,
-        )
-        if not neon:
-            die(
-                "NEON_DB_URL is required: set it in .env, export it, or run interactively "
-                "(it cannot be generated)"
-            )
-        env.set("NEON_DB_URL", neon, section=S_DB)
-
-        db_url = env.get("DB_URL")
-        # `is_placeholder_dsn` treats empty as "not a sample" (an empty value disables things),
-        # but DB_URL is required, so a missing or empty line must be derived as well.
-        if db_url is None or not db_url.strip() or is_placeholder_dsn(db_url):
-            try:
-                db_url = npgsql_connection_string(neon)
-            except ValueError as exc:
-                die(f"cannot derive DB_URL from NEON_DB_URL: {exc}")
-            self.report.created.append((".env", "DB_URL"))
-            note(
-                "DB_URL was derived from NEON_DB_URL; edit .env if the backend should use a "
-                "different Npgsql connection string."
-            )
-        env.set("DB_URL", db_url, section=S_DB)
-
-        # 2. Backend secrets. The device code is not rotated: it is the built-in admin's stored
-        #    password, so rotating it would lock that account out.
-        env.set("Jwt__Secret", self.secret(env, "Jwt__Secret", new_secret), section=S_AUTH)
+        env.set("Jwt__Secret", self.secret(env, "Jwt__Secret", new_secret), section=section_auth)
         env.set("Jwt__ExpirationMinutes", self.plain(env, "Jwt__ExpirationMinutes", "30"))
         if env.has("Admin__DeviceCode") and not is_placeholder(env.get("Admin__DeviceCode")):
             env.set("Admin__DeviceCode", env.get("Admin__DeviceCode") or "")
         else:
             env.set("Admin__DeviceCode", self.secret(env, "Admin__DeviceCode", new_device_code))
 
-        # PiAuth:ApiKey is the legacy single-key setting and the backend always maps it to
-        # PiAuth:DefaultSystemId (sys-001 unless overridden). It therefore belongs to the
-        # *default* system, not to whichever system happens to be first on the command line:
-        # `--systems sys-002` must not hand sys-001's key to the sys-002 Pi, or that Pi would
-        # ingest into sys-001.
-        default_system = env.get("PiAuth__DefaultSystemId")
-        if not default_system or is_placeholder(default_system):
-            default_system = DEFAULT_LEGACY_SYSTEM
         env.set("PiAuth__ApiKey", self.secret(env, "PiAuth__ApiKey", new_pi_key))
-        env.set("PiAuth__DefaultSystemId", default_system)
-        env.set("PiAuth__NodeSystemId", self.plain(env, "PiAuth__NodeSystemId", ""))
-        # A Systems entry for the default system would only add a second, unused key for the same
-        # tenant (an earlier buggy run may have created one), so drop it.
-        if env.remove(f"PiAuth__Systems__{default_system}"):
-            self.report.notes.append(
-                f"removed redundant PiAuth__Systems__{default_system}: PiAuth__ApiKey already "
-                "owns that system via PiAuth__DefaultSystemId"
-            )
-        for system in self.managed_systems():
-            if system == default_system:
-                continue
+        env.set("PiAuth__DefaultSystemId", system)
+        env.set("PiAuth__NodeSystemId", system)
+        for additional_system in self.o.systems[1:]:
             env.set(
-                f"PiAuth__Systems__{system}",
-                self.secret(env, f"PiAuth__Systems__{system}", new_pi_key),
+                f"PiAuth__Systems__{additional_system}",
+                self.secret(
+                    env,
+                    f"PiAuth__Systems__{additional_system}",
+                    new_pi_key,
+                ),
             )
-        for system in self.managed_systems():
+            terminal_secret_key = (
+                f"PiAuth__AlertTerminalSystems__{additional_system}"
+            )
             env.set(
-                f"PiAuth__AlertTerminalSystems__{system}",
-                self.secret(env, f"PiAuth__AlertTerminalSystems__{system}", new_terminal_key),
+                terminal_secret_key,
+                self.secret(env, terminal_secret_key, new_terminal_key),
             )
+        terminal_key = env.get(f"PiAuth__AlertTerminalSystems__{system}")
+        if not terminal_key or is_placeholder(terminal_key):
+            terminal_key = self.secret(env, "ALERT_TERMINAL_API_KEY", new_terminal_key)
+        env.set("ALERT_TERMINAL_API_KEY", terminal_key)
+        env.set(f"PiAuth__AlertTerminalSystems__{system}", terminal_key)
 
-        # 3. Secret shared with external-auth-service and the dashboard.
-        internal = self.secret(env, "INTERNAL_API_SECRET", new_secret)
-        env.set("INTERNAL_API_SECRET", internal, section=S_EXTERNAL)
-        # A stale ExternalAuth__InternalSecret would silently fail admin validation.
+        if self.o.provision:
+            internal = os.environ.get("INTERNAL_API_SECRET", "").strip() or env.get(
+                "INTERNAL_API_SECRET"
+            )
+        else:
+            internal = env.get("INTERNAL_API_SECRET") or os.environ.get(
+                "INTERNAL_API_SECRET", ""
+            ).strip()
+        if not internal:
+            if self.o.provision:
+                die("INTERNAL_API_SECRET must be supplied by the Worker deployment for --provision")
+            internal = self.secret(env, "INTERNAL_API_SECRET", new_secret)
+        env.set("INTERNAL_API_SECRET", internal, section=section_auth)
         env.set("ExternalAuth__InternalSecret", internal)
         env.set("ExternalAuth__UseStub", "false")
-        env.set(
-            "ExternalAuth__BaseUrl",
-            self.plain(env, "ExternalAuth__BaseUrl", DEFAULT_LOCAL_EXTERNAL_AUTH),
+        external_auth_url = self.external(
+            env,
+            "EXTERNAL_AUTH_URL",
+            "EXTERNAL_AUTH_URL (deployed external-auth Worker URL)",
+            DEFAULT_LOCAL_EXTERNAL_AUTH,
         )
+        env.set("EXTERNAL_AUTH_URL", external_auth_url)
+        env.set("ExternalAuth__BaseUrl", external_auth_url)
 
-        # 4. BFF session key, shared with frontend/.env.local. A key already present in the legacy
-        #    frontend/.env is adopted so existing dev cookies keep verifying.
         env.set(
             "BFF_SESSION_SECRET",
             self.secret(env, "BFF_SESSION_SECRET", self.bff_secret_fallback),
-            section=S_BFF,
+            section="# --- BFF/session configuration ------------------------------------------------",
         )
 
-        # 5. MQTT broker credentials. mosquitto/acl names exactly `backend` and `dashboard`.
         backend_user = self.plain(env, "MQTT_BACKEND_USER", DEFAULT_MQTT_BACKEND_USER)
         client_user = self.plain(env, "MQTT_CLIENT_USER", DEFAULT_MQTT_CLIENT_USER)
-        if backend_user != DEFAULT_MQTT_BACKEND_USER or client_user != DEFAULT_MQTT_CLIENT_USER:
-            warn(
-                "MQTT users were renamed, but mosquitto/acl still grants only `backend` and "
-                "`dashboard`. Update mosquitto/acl or MQTT clients cannot authenticate."
-            )
-        env.set("MQTT_BACKEND_USER", backend_user, section=S_MQTT)
-        backend_pass = self.secret(env, "MQTT_BACKEND_PASS", new_secret)
-        env.set("MQTT_BACKEND_PASS", backend_pass)
+        env.set("MQTT_BACKEND_USER", backend_user)
+        env.set("MQTT_BACKEND_PASS", self.secret(env, "MQTT_BACKEND_PASS", new_secret))
         env.set("MQTT_CLIENT_USER", client_user)
         client_pass = self.secret(env, "MQTT_CLIENT_PASS", new_secret)
         env.set("MQTT_CLIENT_PASS", client_pass)
         env.set("Mqtt__Enabled", self.plain(env, "Mqtt__Enabled", "true"))
-        env.set("Mqtt__Host", self.plain(env, "Mqtt__Host", "mosquitto"))
-        env.set("Mqtt__Port", self.plain(env, "Mqtt__Port", "1883"))
         env.set("Mqtt__TopicPrefix", self.plain(env, "Mqtt__TopicPrefix", "systems"))
 
-        # 6. Browser-facing realtime endpoints.
-        mediamtx = self.external(
-            env,
-            "MEDIAMTX_PUBLIC_URL",
-            "MEDIAMTX_PUBLIC_URL (browser-reachable MediaMTX origin, empty = MJPEG fallback)",
-            DEFAULT_MEDIAMTX_PUBLIC,
+        lan_host = self.lan_host()
+        env.set("EDGE_LAN_BIND", self.plain(env, "EDGE_LAN_BIND", lan_host))
+        env.set(
+            "DASHBOARD_PUBLIC_URL",
+            self.external(env, "DASHBOARD_PUBLIC_URL", "DASHBOARD_PUBLIC_URL (Vercel dashboard URL)"),
         )
-        env.set("MEDIAMTX_PUBLIC_URL", mediamtx, section=S_REALTIME)
-
-        mqtt_ws = self.external(
-            env,
-            "MQTT_PUBLIC_WS_URL",
-            "MQTT_PUBLIC_WS_URL (browser-reachable ws://, empty = polling fallback)",
-            DEFAULT_MQTT_WS_PUBLIC,
-        )
-        env.set("MQTT_PUBLIC_WS_URL", mqtt_ws)
-        env.set("MQTT_PUBLIC_USER", client_user)
-        env.set("MQTT_PUBLIC_PASS", client_pass)
-
-        # 7. Tailscale sidecar.
-        ts_authkey = self.external(
-            env,
-            "TS_AUTHKEY",
-            "TS_AUTHKEY (tagged Tailscale auth key, empty = sidecar disabled)",
-        )
-        env.set("TS_AUTHKEY", ts_authkey, section=S_TAILSCALE)
-        env.set("TS_HOSTNAME", self.plain(env, "TS_HOSTNAME", DEFAULT_TS_HOSTNAME))
-        env.set("TS_EXTRA_ARGS", self.plain(env, "TS_EXTRA_ARGS", ""))
-
-        # 8. Network / dashboard policy.
-        env.set("ALLOWED_ORIGINS", self.plain(env, "ALLOWED_ORIGINS", ""), section=S_NET)
-        env.set("COOKIE_SECURE", self.plain(env, "COOKIE_SECURE", "false"))
-        env.set("TRUST_PROXY_HEADERS", self.plain(env, "TRUST_PROXY_HEADERS", "false"))
-        env.set("EDGE_BACKENDS_JSON", self.plain(env, "EDGE_BACKENDS_JSON", ""))
+        env.set("CLOUDFLARE_TUNNEL_TOKEN", self.plain(env, "CLOUDFLARE_TUNNEL_TOKEN", ""))
+        env.set("CLOUDFLARE_TUNNEL_ID", self.plain(env, "CLOUDFLARE_TUNNEL_ID", ""))
+        env.set("ALLOWED_ORIGINS", self.plain(env, "ALLOWED_ORIGINS", ""))
+        env.set("COOKIE_SECURE", self.plain(env, "COOKIE_SECURE", "true"))
+        env.set("TRUST_PROXY_HEADERS", self.plain(env, "TRUST_PROXY_HEADERS", "true"))
         env.set("Cors__AllowedOrigins", self.plain(env, "Cors__AllowedOrigins", ""))
 
-        # 9. Scrub anything that trips ProductionSecretValidator.
+        # Scrub anything that trips ProductionSecretValidator.
         removed = env.remove_key_prefixes(FORBIDDEN_KEY_PREFIXES)
         if removed:
             self.report.notes.append(
@@ -859,25 +1045,6 @@ class Provisioner:
 
         self.warn_about_dev_looking_secrets()
 
-        # compose.yaml lists its PiAuth pass-throughs by name, so a new system needs its own
-        # entries or the backend never sees that key (and the Pi gets 401s).
-        missing_forwarding = [
-            f"PiAuth__Systems__{s}"
-            for s in self.managed_systems()
-            if s != default_system and s not in {"sys-002"}
-        ] + [
-            f"PiAuth__AlertTerminalSystems__{s}"
-            for s in self.managed_systems()
-            if s not in {"sys-001", "sys-002"}
-        ]
-        if missing_forwarding:
-            self.report.notes.append(
-                "compose.yaml forwards PiAuth__ApiKey (DefaultSystemId), "
-                "PiAuth__Systems__sys-002 and PiAuth__AlertTerminalSystems__sys-001/2 only; add "
-                "pass-through entries for "
-                + ", ".join(missing_forwarding)
-                + " or the backend never sees those keys (the devices get 401s)."
-            )
 
     def warn_about_dev_looking_secrets(self) -> None:
         """Flag preserved values that are not repo placeholders but still look like dev keys.
@@ -887,7 +1054,7 @@ class Provisioner:
         trusting the stack with a real camera.
         """
         suspects: list[str] = []
-        for env in (self.root_env, self.auth_env):
+        for env in (self.root_env,):
             for key, value in env.items():
                 if not value or is_placeholder(value):
                     continue
@@ -899,68 +1066,12 @@ class Provisioner:
                 "them): " + ", ".join(suspects)
             )
 
-    # ---- external-auth-service/.env ---------------------------------------------------------
-    def provision_external_auth_env(self) -> None:
-        env = self.auth_env
-        neon = self.root_env.get("NEON_DB_URL") or ""
-        internal = self.root_env.get("INTERNAL_API_SECRET") or ""
-
-        env.set(
-            "DATABASE_URL",
-            neon,
-            section=(
-                "# --- Neon PostgreSQL (same value as the repository root .env) -----------------"
-            ),
-        )
-        env.set(
-            "INTERNAL_API_SECRET",
-            internal,
-            section=(
-                "# --- Shared with the backend as ExternalAuth__InternalSecret --------------------"
-            ),
-        )
-        env.set("PORT", self.plain(env, "PORT", "3001"))
-
-        # scripts/seed.ts seeds exactly sys-001 and sys-002, numbered 1-based. A Pi key here that
-        # differs from the backend's PiAuth key would desynchronize that Pi on the next seed, so
-        # both slots are always written from the root .env keys (see managed_systems).
-        seed_section = (
-            "# --- Factory-kit seed values (`npm run seed`) -------------------------------------\n"
-            "# SEED_PI_API_KEY_SYS_00N must equal the backend's PiAuth key for the same system,\n"
-            "# otherwise a re-seed desynchronizes that Pi from the backend."
-        )
-        for index, system in enumerate(SEEDED_SYSTEMS, start=1):
-            env.set(
-                f"SEED_CAM_ADMIN_{index}_PASSWORD",
-                self.seed_password(env, index),
-                section=seed_section if index == 1 else None,
-            )
-            env.set(f"SEED_PI_API_KEY_SYS_{index:03d}", self.pi_key(system))
-
-        unsupported = [s for s in self.o.systems if s not in SEEDED_SYSTEMS]
-        if unsupported:
-            self.report.notes.append(
-                "external-auth-service/scripts/seed.ts only seeds sys-001 and sys-002; extend its "
-                "`kits` array for " + ", ".join(unsupported) + "."
-            )
-
-    def managed_systems(self) -> list[str]:
-        """Requested systems plus the factory kits seed.ts always creates."""
-        systems = list(self.o.systems)
-        for seeded in SEEDED_SYSTEMS:
-            if seeded not in systems:
-                systems.append(seeded)
-        return systems
-
-    def seed_password(self, env: EnvFile, index: int) -> str:
-        return self.secret(env, f"SEED_CAM_ADMIN_{index}_PASSWORD", new_secret)
-
     def default_system(self) -> str:
-        """System that owns the legacy PiAuth__ApiKey (read after the root .env is provisioned)."""
+        """The single system served by this edge Compose installation."""
         value = self.root_env.get("PiAuth__DefaultSystemId")
         if value and not is_placeholder(value):
             return value
-        return DEFAULT_LEGACY_SYSTEM
+        return self.o.systems[0]
 
     def pi_key(self, system: str) -> str:
         if system == self.default_system():
@@ -971,51 +1082,26 @@ class Provisioner:
     def provision_frontend_env(self) -> None:
         env = self.frontend_env
         root = self.root_env
-        mediamtx = root.get("MEDIAMTX_PUBLIC_URL") or ""
-        mqtt_ws = root.get("MQTT_PUBLIC_WS_URL") or ""
-
-        env.set(
-            "BACKEND_URL",
-            self.plain(env, "BACKEND_URL", DEFAULT_LOCAL_BACKEND),
-            section=(
-                "# --- Local development (`next dev` on the host) -------------------------------\n"
-                f"# {GENERATED_MARKER}. Gitignored. Docker Compose supplies its own environment\n"
-                "# block and ignores this file."
-            ),
-        )
-        env.set(
-            "BACKEND_DEFAULT_SYSTEM_ID",
-            self.plain(env, "BACKEND_DEFAULT_SYSTEM_ID", self.o.systems[0]),
-        )
-        # These three must match the root .env exactly.
+        # These values configure a local BFF only; Vercel has its own deployment environment.
         env.set("BFF_SESSION_SECRET", root.get("BFF_SESSION_SECRET") or "")
         env.set("INTERNAL_API_SECRET", root.get("INTERNAL_API_SECRET") or "")
         env.set(
             "EXTERNAL_AUTH_URL",
-            self.plain(env, "EXTERNAL_AUTH_URL", self.external_auth_url()),
+            root.get("EXTERNAL_AUTH_URL") or self.external_auth_url(),
         )
+        env.set(
+            "TENANT_CONFIG_READ_SECRET",
+            self.external(env, "TENANT_CONFIG_READ_SECRET", "TENANT_CONFIG_READ_SECRET"),
+        )
+        env.set("CF_ACCESS_CLIENT_ID", self.plain(env, "CF_ACCESS_CLIENT_ID", ""))
+        env.set("CF_ACCESS_CLIENT_SECRET", self.plain(env, "CF_ACCESS_CLIENT_SECRET", ""))
+        env.set("TRUST_PROXY_HEADERS", self.plain(env, "TRUST_PROXY_HEADERS", "true"))
         # The legacy frontend/.env is only noted, never deleted.
         if self.legacy_frontend_env is not None:
             self.report.notes.append(
                 f"{self.rel(self.legacy_frontend_env.path)} is still present and Next.js now "
                 "prefers .env.local; delete it once the generated values look right."
             )
-        env.set(
-            "MEDIAMTX_PUBLIC_URL",
-            self.plain(env, "MEDIAMTX_PUBLIC_URL", mediamtx),
-            section=(
-                "# --- Browser-facing realtime endpoints (mirrors the root .env) ------------------"
-            ),
-        )
-        env.set("NEXT_PUBLIC_MEDIAMTX_URL", self.plain(env, "NEXT_PUBLIC_MEDIAMTX_URL", mediamtx))
-        env.set("MQTT_PUBLIC_WS_URL", self.plain(env, "MQTT_PUBLIC_WS_URL", mqtt_ws))
-        env.set(
-            "MQTT_PUBLIC_USER",
-            self.plain(
-                env, "MQTT_PUBLIC_USER", root.get("MQTT_CLIENT_USER") or DEFAULT_MQTT_CLIENT_USER
-            ),
-        )
-        env.set("MQTT_PUBLIC_PASS", root.get("MQTT_CLIENT_PASS") or "")
         env.set("COOKIE_SECURE", self.plain(env, "COOKIE_SECURE", "false"))
 
     def bff_secret_fallback(self) -> str:
@@ -1027,16 +1113,12 @@ class Provisioner:
         return new_secret()
 
     def external_auth_url(self) -> str:
-        """Server-side external-auth target for `next dev` on the host.
-
-        A deployed Cloudflare Worker URL from the legacy frontend/.env wins, then the backend's
-        own ExternalAuth__BaseUrl; otherwise the locally published compose service.
-        """
+        """Server-side external-auth target for local `next dev`."""
         if self.legacy_frontend_env is not None:
             legacy = self.legacy_frontend_env.get("EXTERNAL_AUTH_URL")
             if legacy and not is_placeholder(legacy):
                 return legacy
-        value = self.root_env.get("ExternalAuth__BaseUrl")
+        value = self.root_env.get("EXTERNAL_AUTH_URL")
         if value and not is_placeholder(value):
             return value
         return DEFAULT_LOCAL_EXTERNAL_AUTH
@@ -1064,14 +1146,6 @@ class Provisioner:
             if defined and not is_placeholder(defined):
                 self._lan_cache = defined
                 return defined
-
-        for candidate in (
-            url_host(self.root_env.get("MEDIAMTX_PUBLIC_URL")),
-            url_host(self.root_env.get("MQTT_PUBLIC_WS_URL")),
-        ):
-            if candidate:
-                self._lan_cache = candidate
-                return candidate
 
         answer = self.ask(
             "LAN address of this machine (Pi RTSP ingest + ESP32 MQTT broker)",
@@ -1115,18 +1189,14 @@ class Provisioner:
         self._wifi_cache = (ssid, password)
         return self._wifi_cache
 
-    def backend_host(self) -> str:
-        return self.root_env.get("TS_HOSTNAME") or DEFAULT_TS_HOSTNAME
-
     def provision_pi_env(self, system: str) -> None:
         env = self.pi_envs[system]
-        backend_host = self.backend_host()
         lan_host = self.lan_host()
         key = self.pi_key(system)
 
         env.set(
             "BACKEND_HOST",
-            self.plain(env, "BACKEND_HOST", backend_host),
+            lan_host if self._lan_explicit else self.plain(env, "BACKEND_HOST", lan_host),
             section=(
                 f"# {GENERATED_MARKER} for {system}. Gitignored, mode 0600.\n"
                 "# Install as /etc/security-camera-pi.env (systemd EnvironmentFile)."
@@ -1134,7 +1204,7 @@ class Provisioner:
         )
         env.set(
             "BACKEND_URL",
-            self.plain(env, "BACKEND_URL", f"http://{backend_host}:{DEFAULT_BACKEND_PORT}"),
+            self.plain(env, "BACKEND_URL", f"http://{lan_host}:{DEFAULT_BACKEND_PORT}"),
         )
         env.set("SYSTEM_ID", system)
         env.set("PI_API_KEY", key)
@@ -1172,12 +1242,8 @@ class Provisioner:
     # ---- dist/devices/<id>/config.h ---------------------------------------------------------
     def provision_config_header(self, system: str) -> None:
         text = self.config_headers[system]
-        backend_host = self.backend_host()
         lan_host = self.lan_host()
         ssid, wifi_password = self.wifi()
-        mqtt_ws = self.root_env.get("MQTT_PUBLIC_WS_URL") or ""
-        use_tls = mqtt_ws.startswith(("wss://", "mqtts://"))
-        # mosquitto/acl only grants the `dashboard` client read access to systems/#.
         mqtt_user = self.root_env.get("MQTT_CLIENT_USER") or DEFAULT_MQTT_CLIENT_USER
 
         replacements = [
@@ -1185,13 +1251,13 @@ class Provisioner:
             ("WIFI_PASSWORD", f'"{c_string(wifi_password)}"'),
             ("SYSTEM_ID", f'"{c_string(system)}"'),
             ("MQTT_HOST", f'"{c_string(lan_host)}"'),
-            ("MQTT_PORT", "8883" if use_tls else "1883"),
-            ("MQTT_USE_TLS", "true" if use_tls else "false"),
+            ("MQTT_PORT", "1883"),
+            ("MQTT_USE_TLS", "false"),
             ("MQTT_USERNAME", f'"{c_string(mqtt_user)}"'),
             ("MQTT_PASSWORD", f'"{c_string(self.root_env.get("MQTT_CLIENT_PASS") or "")}"'),
             (
                 "FALLBACK_STATUS_URL",
-                f'"http://{c_string(backend_host)}:{DEFAULT_BACKEND_PORT}/api/device/status"',
+                f'"http://{c_string(lan_host)}:{DEFAULT_BACKEND_PORT}/api/device/status"',
             ),
             (
                 "FALLBACK_API_KEY",
@@ -1385,6 +1451,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  scripts/init_env.py\n"
             "  scripts/init_env.py --non-interactive --systems sys-001,sys-002\n"
+            "  scripts/init_env.py --systems sys-001 --provision\n"
             "  scripts/init_env.py --rotate\n"
             "  scripts/init_env.py --check\n"
             "  scripts/init_env.py --push-pi pi@cam-001 --system sys-001\n"
@@ -1400,8 +1467,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rotate",
         action="store_true",
-        help="regenerate every secret: JWT, BFF session key, internal API secret, MQTT "
-        "passwords, Pi/terminal keys and factory-admin seed passwords",
+        help="regenerate edge secrets and the local factory-admin password",
+    )
+    parser.add_argument(
+        "--provision",
+        action="store_true",
+        help="use technician-only Cloudflare credentials to configure a tunnel, DNS, Access, "
+        "and the Worker tenant registry",
     )
     parser.add_argument(
         "--non-interactive",
@@ -1503,15 +1575,14 @@ def print_rotation_warnings(root: Path, provisioner: Provisioner) -> None:
         print(f"       docker volume rm {MOSQUITTO_VOLUME}")
     if not provisioner.report.rotated:
         return
-    print("   - INTERNAL_API_SECRET changed: restart external-auth-service and update the")
-    print("     Cloudflare Worker secret (`cd external-auth-service && npx wrangler secret put")
-    print("     INTERNAL_API_SECRET`).")
+    print("   - INTERNAL_API_SECRET changed: update the matching Cloudflare Worker secret and")
+    print("     Vercel environment variable; also restart the edge backend.")
     print("   - BFF_SESSION_SECRET changed: every bff_session cookie is invalid; users must")
     print("     sign in again.")
     print("   - Pi / terminal keys changed: re-push each pi.env (--push-pi) and re-flash each")
     print("     ESP32 (--flash-esp32).")
-    print("   - Factory-admin seed passwords changed: re-run")
-    print("     `npm --prefix external-auth-service run seed`.")
+    print("   - Existing factory-admin credentials in dist/provisioning may need to be")
+    print("     re-provisioned with --provision.")
 
 
 def mosquitto_volume_exists() -> bool:
@@ -1534,16 +1605,13 @@ def print_credentials(provisioner: Provisioner) -> None:
     env = provisioner.root_env
     print()
     print(f"Credentials stored in {provisioner.rel(env.path)}")
-    device_code = env.get("Admin__DeviceCode")
-    if device_code:
-        print(f"  built-in admin initial password (Admin__DeviceCode): {device_code}")
     for system in provisioner.o.systems:
-        key = provisioner.pi_key(system)
-        if system in SEEDED_SYSTEMS:
-            username = f"cam_admin_{SEEDED_SYSTEMS.index(system) + 1}"
-            print(f"  {system}: factory admin {username!r}, Pi API key {key}")
-        else:
-            print(f"  {system}: Pi API key {key}")
+        print(f"  {system}: device credentials are in {provisioner.rel(env.path)}")
+    if provisioner.technician_env is not None:
+        print(
+            "  factory-admin and Cloudflare Access credentials: "
+            f"{provisioner.rel(provisioner.technician_env.path)}"
+        )
 
 
 def print_next_steps(provisioner: Provisioner, args: argparse.Namespace) -> None:
@@ -1551,7 +1619,11 @@ def print_next_steps(provisioner: Provisioner, args: argparse.Namespace) -> None
     print()
     print("Next steps")
     print("  docker compose up -d --build")
-    print("  npm --prefix external-auth-service run seed")
+    if not args.provision:
+        print(
+            "  Run scripts/init_env.py --provision after setting Cloudflare/Worker technician "
+            "credentials."
+        )
     if not args.push_pi:
         print(f"  scripts/init_env.py --push-pi pi@<host> --system {first}")
     if not args.flash_esp32:
@@ -1562,9 +1634,13 @@ def run_check(root: Path, systems: list[str]) -> int:
     problems: list[str] = []
 
     root_env = EnvFile(root / ".env")
-    auth_env = EnvFile(root / "external-auth-service" / ".env")
     frontend_env = EnvFile(root / "frontend" / ".env.local")
     pi_envs = {s: EnvFile(root / "dist" / "devices" / s / "pi.env") for s in systems}
+    technician_envs = {
+        s: EnvFile(root / "dist" / "provisioning" / s / "technician.env")
+        for s in systems
+        if (root / "dist" / "provisioning" / s / "technician.env").exists()
+    }
     headers: dict[str, str] = {}
     for system in systems:
         path = root / "dist" / "devices" / system / "config.h"
@@ -1572,9 +1648,9 @@ def run_check(root: Path, systems: list[str]) -> int:
 
     paths = [
         root_env.path,
-        auth_env.path,
         frontend_env.path,
         *(env.path for env in pi_envs.values()),
+        *(env.path for env in technician_envs.values()),
         *(root / "dist" / "devices" / s / "config.h" for s in systems),
     ]
 
@@ -1588,7 +1664,7 @@ def run_check(root: Path, systems: list[str]) -> int:
         if mode != 0o600:
             problems.append(f"{os.path.relpath(path, root)}: mode {mode:o} (expected 600)")
 
-    env_files = [root_env, auth_env, frontend_env, *pi_envs.values()]
+    env_files = [root_env, frontend_env, *pi_envs.values(), *technician_envs.values()]
     problems += verify_forbidden_values(root, env_files, headers)
     for env in env_files:
         for key in env.duplicate_keys():
@@ -1605,9 +1681,6 @@ def run_check(root: Path, systems: list[str]) -> int:
 
     internal = root_env.get("INTERNAL_API_SECRET")
     mismatch(
-        auth_env.path, "INTERNAL_API_SECRET", auth_env.get("INTERNAL_API_SECRET"), internal
-    )
-    mismatch(
         frontend_env.path,
         "INTERNAL_API_SECRET",
         frontend_env.get("INTERNAL_API_SECRET"),
@@ -1619,23 +1692,47 @@ def run_check(root: Path, systems: list[str]) -> int:
         frontend_env.get("BFF_SESSION_SECRET"),
         root_env.get("BFF_SESSION_SECRET"),
     )
-    mismatch(
-        auth_env.path, "DATABASE_URL", auth_env.get("DATABASE_URL"), root_env.get("NEON_DB_URL")
-    )
+    if root_env.get("CF_ACCESS_CLIENT_SECRET") or root_env.get("CF_ACCESS_CLIENT_ID"):
+        problems.append(".env: Cloudflare Access credentials belong only in the BFF environment")
+    technician = technician_envs.get(systems[0])
+    if technician is not None:
+        mismatch(
+            frontend_env.path,
+            "CF_ACCESS_CLIENT_ID",
+            frontend_env.get("CF_ACCESS_CLIENT_ID"),
+            technician.get("CF_ACCESS_CLIENT_ID"),
+        )
+        mismatch(
+            frontend_env.path,
+            "CF_ACCESS_CLIENT_SECRET",
+            frontend_env.get("CF_ACCESS_CLIENT_SECRET"),
+            technician.get("CF_ACCESS_CLIENT_SECRET"),
+        )
 
     if (root_env.get("ExternalAuth__InternalSecret") or "") != (internal or ""):
         problems.append(".env: ExternalAuth__InternalSecret does not match INTERNAL_API_SECRET")
-    if is_placeholder_dsn(root_env.get("NEON_DB_URL")):
-        problems.append(".env: NEON_DB_URL still holds the sample connection string")
-    if is_placeholder_dsn(root_env.get("DB_URL")):
-        problems.append(".env: DB_URL still holds the sample connection string")
-    if is_placeholder_dsn(auth_env.get("DATABASE_URL")):
-        problems.append(
-            "external-auth-service/.env: DATABASE_URL still holds the sample connection string"
-        )
+    db_url = root_env.get("DB_URL") or ""
+    if not db_url.startswith("Host=postgres;") or "Database=security_camera" not in db_url:
+        problems.append(".env: DB_URL must target the local postgres Compose service")
+    if not root_env.get("POSTGRES_PASSWORD") or (
+        f"Password={root_env.get('POSTGRES_PASSWORD')}" not in db_url
+    ):
+        problems.append(".env: DB_URL password does not match POSTGRES_PASSWORD")
+    if root_env.get("NEON_DB_URL"):
+        problems.append(".env: NEON_DB_URL must not be configured on a customer edge server")
+    for technician_only in (
+        "CLOUDFLARE_API_TOKEN",
+        "PROVISIONING_API_SECRET",
+        "TENANT_CONFIG_READ_SECRET",
+    ):
+        if root_env.get(technician_only):
+            problems.append(f".env: {technician_only} must not be stored on a customer edge server")
+    external_auth_url = root_env.get("EXTERNAL_AUTH_URL") or ""
+    if not external_auth_url.startswith("https://") or "example.workers.dev" in external_auth_url:
+        problems.append(".env: EXTERNAL_AUTH_URL must be the deployed HTTPS Worker URL")
     # PiAuth__ApiKey always belongs to PiAuth__DefaultSystemId, which is not necessarily the
     # first --systems entry.
-    default_system = root_env.get("PiAuth__DefaultSystemId") or DEFAULT_LEGACY_SYSTEM
+    default_system = root_env.get("PiAuth__DefaultSystemId") or systems[0]
     if root_env.has(f"PiAuth__Systems__{default_system}"):
         problems.append(
             f".env: PiAuth__Systems__{default_system} duplicates the legacy "
@@ -1643,13 +1740,6 @@ def run_check(root: Path, systems: list[str]) -> int:
         )
     if (root_env.get("ExternalAuth__UseStub") or "false").lower() == "true":
         problems.append(".env: ExternalAuth__UseStub must be false")
-
-    mismatch(
-        frontend_env.path,
-        "MQTT_PUBLIC_PASS",
-        frontend_env.get("MQTT_PUBLIC_PASS"),
-        root_env.get("MQTT_CLIENT_PASS"),
-    )
 
     for system in systems:
         env = pi_envs[system]
@@ -1711,6 +1801,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check:
         return run_check(root, systems)
+    if args.provision and len(systems) != 1:
+        die("--provision requires exactly one --systems entry (one edge site per tunnel)")
 
     interactive = not args.non_interactive
     if interactive and not sys.stdin.isatty():
@@ -1729,17 +1821,22 @@ def main(argv: list[str] | None = None) -> int:
         lan_host=args.lan_host,
         wifi_ssid=args.wifi_ssid,
         wifi_password=args.wifi_password,
+        provision=args.provision,
     )
     provisioner = Provisioner(options)
-    provisioner.run()
+    try:
+        provisioner.run()
+    except RuntimeError as exc:
+        die(str(exc))
     provisioner.write_all()
 
     env_files = [
         provisioner.root_env,
-        provisioner.auth_env,
         provisioner.frontend_env,
         *provisioner.pi_envs.values(),
     ]
+    if provisioner.technician_env is not None:
+        env_files.append(provisioner.technician_env)
     problems = verify_forbidden_values(root, env_files, provisioner.config_headers)
     problems += ensure_gitignore(root, provisioner.report.files, fix=True)
     for path in provisioner.report.files:

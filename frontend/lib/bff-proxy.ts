@@ -1,14 +1,17 @@
 import { readCookie } from "./cookies.ts";
 import {
   buildUpstreamHeaders,
-  resolveBackendUrl,
   BackendNotConfiguredError,
   isRequestOriginAllowed,
-  UnknownSystemError,
 } from "./edge-router.ts";
 import { isRouteAllowed, isStreamingRoute } from "./route-allowlist.ts";
 import { getSessionSecret, openSession, SESSION_COOKIE_NAME } from "./session-crypto.ts";
 import { sessionClearCookieHeader } from "./session-cookie.ts";
+import {
+  getTenantConfig,
+  TenantConfigNotFoundError,
+  TenantConfigUnavailableError,
+} from "./tenant-config.ts";
 
 /**
  * The BFF proxy core.
@@ -142,22 +145,22 @@ export async function handleProxy(request: Request, path: string[]): Promise<Res
   let backendUrl: string;
 
   try {
-    backendUrl = resolveBackendUrl(session.systemId);
+    backendUrl = (await getTenantConfig(session.systemId)).backendUrl;
   } catch (error) {
-    if (error instanceof UnknownSystemError) {
+    if (error instanceof TenantConfigNotFoundError) {
       // A sealed systemId that no longer maps to a private backend must never fall back to a
       // different system's upstream.
       return forbiddenResponse("This camera system is not available on this dashboard.");
     }
 
-    if (error instanceof BackendNotConfiguredError) {
+    if (error instanceof TenantConfigUnavailableError || error instanceof BackendNotConfiguredError) {
       return jsonResponse(
         {
-          title: "Dashboard misconfigured",
+          title: "Tenant routing unavailable",
           status: 500,
-          detail: "No private backend is configured. Set EDGE_BACKENDS_JSON or BACKEND_URL.",
+          detail: error.message,
         },
-        500,
+        503,
       );
     }
 
@@ -183,11 +186,20 @@ export async function handleProxy(request: Request, path: string[]): Promise<Res
 
   const init: StreamingRequestInit = {
     method,
-    headers: buildUpstreamHeaders(request, session.edgeJwt),
+    headers: new Headers(),
     cache: "no-store",
     redirect: "manual",
     signal,
   };
+
+  try {
+    init.headers = buildUpstreamHeaders(request, session.edgeJwt);
+  } catch (error) {
+    if (error instanceof BackendNotConfiguredError) {
+      return jsonResponse({ title: "Upstream access is not configured", status: 503 }, 503);
+    }
+    throw error;
+  }
 
   if (hasBody && request.body) {
     init.body = request.body;
@@ -220,7 +232,7 @@ export async function handleProxy(request: Request, path: string[]): Promise<Res
       {
         title: "Cannot reach the camera backend",
         status: 502,
-        detail: "The backend is unavailable. Check EDGE_BACKENDS_JSON / BACKEND_URL and try again.",
+        detail: "The edge camera backend is unavailable. Check the tenant endpoint configuration and try again.",
       },
       502,
     );

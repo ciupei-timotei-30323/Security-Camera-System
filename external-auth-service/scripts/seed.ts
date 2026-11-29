@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
 import { hash } from "bcryptjs";
 
@@ -45,17 +46,22 @@ const schemaPath = fileURLToPath(new URL("../schema.sql", import.meta.url));
 const schema = await readFile(schemaPath, "utf8");
 
 await sql.query(schema);
+const migrationPath = fileURLToPath(
+  new URL("../migrations/0002_tenant_endpoints_and_hashed_pi_keys.sql", import.meta.url),
+);
+await sql.query(await readFile(migrationPath, "utf8"));
 
 for (const kit of kits) {
   const passwordHash = await hash(kit.password, 12);
+  const piApiKeyHash = createHash("sha256").update(kit.piApiKey, "utf8").digest("hex").toUpperCase();
 
   await sql`
-    INSERT INTO factory_kits (system_id, admin_username, password_hash, pi_api_key)
-    VALUES (${kit.systemId}, ${kit.username}, ${passwordHash}, ${kit.piApiKey})
+    INSERT INTO factory_kits (system_id, admin_username, password_hash, pi_api_key_hash)
+    VALUES (${kit.systemId}, ${kit.username}, ${passwordHash}, ${piApiKeyHash})
     ON CONFLICT (system_id) DO UPDATE SET
       admin_username = EXCLUDED.admin_username,
       password_hash = EXCLUDED.password_hash,
-      pi_api_key = EXCLUDED.pi_api_key,
+      pi_api_key_hash = EXCLUDED.pi_api_key_hash,
       is_active = TRUE
   `;
 

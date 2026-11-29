@@ -1,8 +1,9 @@
 import { readCookie } from "./cookies.ts";
-import { isRequestOriginAllowed, resolveBackendUrl } from "./edge-router.ts";
+import { getCloudflareAccessHeaders, isRequestOriginAllowed } from "./edge-router.ts";
 import { isRouteAllowed } from "./route-allowlist.ts";
 import { getSessionSecret, openSession, SESSION_COOKIE_NAME } from "./session-crypto.ts";
 import { sessionClearCookieHeader } from "./session-cookie.ts";
+import { getTenantConfig } from "./tenant-config.ts";
 
 /**
  * `POST /api/auth/logout` — revokes the backend `jti` and always clears the sealed cookie.
@@ -47,9 +48,13 @@ export async function handleLogout(request: Request): Promise<Response> {
     try {
       // Revoke the jti server-side. A failure here must not leave the browser authenticated, so
       // the cookie is cleared unconditionally below.
-      await fetch(`${resolveBackendUrl(session.systemId)}/api/auth/logout`, {
+      const tenant = await getTenantConfig(session.systemId);
+      const upstreamHeaders = getCloudflareAccessHeaders();
+      upstreamHeaders.set("Accept", "application/json");
+      upstreamHeaders.set("Authorization", `Bearer ${session.edgeJwt}`);
+      await fetch(`${tenant.backendUrl}/api/auth/logout`, {
         method: "POST",
-        headers: { Accept: "application/json", Authorization: `Bearer ${session.edgeJwt}` },
+        headers: upstreamHeaders,
         cache: "no-store",
         signal: AbortSignal.timeout(LOGOUT_TIMEOUT_MS),
       });

@@ -43,6 +43,13 @@ export interface RealtimeTicket {
   mqttWsUrl: string;
   mqttUsername: string;
   mqttPassword: string;
+  iceServers: IceServer[];
+}
+
+export interface IceServer {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
 }
 
 export type WebRtcFetch = (input: string, init?: RequestInit) => Promise<Response>;
@@ -68,7 +75,7 @@ export interface PeerConnectionLike {
 
 export interface WebRtcPlayerOptions {
   fetch?: WebRtcFetch;
-  createPeerConnection?: (config: { iceServers: Array<{ urls: string }> }) => PeerConnectionLike;
+  createPeerConnection?: (config: { iceServers: IceServer[] }) => PeerConnectionLike;
   scheduler?: WebRtcScheduler;
   /** How long to wait for ICE to reach `connected` before falling back to MJPEG. */
   iceTimeoutMs?: number;
@@ -80,7 +87,7 @@ export interface WebRtcPlayerOptions {
 }
 
 /** Public STUN server used by both the browser and MediaMTX. */
-export const ICE_SERVERS = [{ urls: "stun:stun.cloudflare.com:3478" }];
+export const ICE_SERVERS: IceServer[] = [{ urls: "stun:stun.cloudflare.com:3478" }];
 
 /** The spec's 5-second budget for a first frame before the MJPEG fallback takes over. */
 export const DEFAULT_ICE_TIMEOUT_MS = 5_000;
@@ -138,9 +145,18 @@ export async function fetchRealtimeTicket(
     typeof ticket.webrtcWhepUrl !== "string" ||
     ticket.webrtcWhepUrl.length === 0 ||
     typeof ticket.streamToken !== "string" ||
-    ticket.streamToken.length === 0
+    ticket.streamToken.length === 0 ||
+    !Array.isArray(ticket.iceServers) ||
+    ticket.iceServers.length === 0 ||
+    !ticket.iceServers.every(
+      (server) =>
+        typeof server === "object" &&
+        server !== null &&
+        (typeof server.urls === "string" ||
+          (Array.isArray(server.urls) && server.urls.every((url) => typeof url === "string"))),
+    )
   ) {
-    throw new WebRtcUnavailableError("The realtime ticket is missing the WHEP URL or stream token.");
+    throw new WebRtcUnavailableError("The realtime ticket is missing valid WHEP or ICE details.");
   }
 
   return {
@@ -150,6 +166,7 @@ export async function fetchRealtimeTicket(
     mqttWsUrl: typeof ticket.mqttWsUrl === "string" ? ticket.mqttWsUrl : "",
     mqttUsername: typeof ticket.mqttUsername === "string" ? ticket.mqttUsername : "",
     mqttPassword: typeof ticket.mqttPassword === "string" ? ticket.mqttPassword : "",
+    iceServers: ticket.iceServers,
   };
 }
 
@@ -213,7 +230,7 @@ export async function postWhepOffer(
 export class WebRtcPlayerController {
   private readonly fetchImpl: WebRtcFetch;
   private readonly createPeerConnection: (config: {
-    iceServers: Array<{ urls: string }>;
+    iceServers: IceServer[];
   }) => PeerConnectionLike;
   private readonly scheduler: WebRtcScheduler;
   private readonly iceTimeoutMs: number;
@@ -276,7 +293,7 @@ export class WebRtcPlayerController {
   }
 
   private async negotiate(ticket: RealtimeTicket): Promise<MediaStream | null> {
-    const peer = this.createPeerConnection({ iceServers: ICE_SERVERS });
+    const peer = this.createPeerConnection({ iceServers: ticket.iceServers });
     this.peer = peer;
     peer.addTransceiver("video", { direction: "recvonly" });
 
