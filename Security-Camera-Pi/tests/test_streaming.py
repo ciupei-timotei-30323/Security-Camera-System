@@ -131,10 +131,11 @@ def test_ffmpeg_command_uses_low_latency_flags() -> None:
     command = build_ffmpeg_command(_config(), "rtsp://pi:key@mediamtx:8554/sys-001")
 
     assert command[0] == "ffmpeg"
+    assert command[command.index("-c:v") + 1] == "libx264"
     assert "-f" in command and "rawvideo" in command
     assert "bgr24" in command
     assert "64x48" in command
-    assert "yuv420p" in command
+    assert command[command.index("-pix_fmt", command.index("-i") + 2) + 1] == "yuv420p"
     # -g 30 style GOP: one keyframe per second at 5 fps.
     assert command[command.index("-g") + 1] == "5"
     assert command[-5:] == [
@@ -148,13 +149,14 @@ def test_ffmpeg_command_uses_low_latency_flags() -> None:
     assert "-tune" in command and "zerolatency" in command
 
 
-def test_ffmpeg_command_omits_libx264_flags_for_hardware_encoder() -> None:
+def test_ffmpeg_command_uses_configured_hardware_encoder() -> None:
     command = build_ffmpeg_command(
         _config(stream_ffmpeg_encoder="h264_v4l2m2m"),
         "rtsp://pi:key@mediamtx:8554/sys-001",
     )
 
     assert "h264_v4l2m2m" in command
+    assert command[command.index("-pix_fmt", command.index("-i") + 2) + 1] == "yuv420p"
     assert "-preset" not in command
     assert "-tune" not in command
 

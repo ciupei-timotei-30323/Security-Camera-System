@@ -193,8 +193,8 @@ ffmpeg's own output) and a `hint` naming the cause:
 | `ffmpeg cannot use the configured encoder` | `STREAM_FFMPEG_ENCODER` is missing from this ffmpeg build; it now falls back to `libx264` automatically. |
 | `ffmpeg exited without a message` | Reproduce by hand with the same `STREAM_*`/`RTSP_*` values, `loglevel error` replaced with `-loglevel verbose`. |
 
-**`ffmpeg_encoder_unavailable`** — informational: `h264_v4l2m2m` is absent, so software `libx264`
-is used (higher CPU, still fine at 720p15 on a Pi 5). Check what your build offers with
+**`ffmpeg_encoder_unavailable`** — informational: the configured encoder is absent, so software
+`libx264` is used (higher CPU, still fine at 720p15 on a Pi 5). Check what your build offers with
 `ffmpeg -hide_banner -encoders | grep h264`.
 
 **ffmpeg is running but the dashboard stays black** — the publish side works, so check that the

@@ -7,8 +7,8 @@ single long-lived ``ffmpeg`` process that encodes H.264 and pushes it to MediaMT
 Why a subprocess instead of ``Picamera2``'s ``H264Encoder``/``FfmpegOutput``:
 
 * The encoder is configured from environment variables without rebuilding the camera pipeline.
-* Raspberry Pi 5 hardware encoding is available through ``h264_v4l2m2m``; the plain software
-  ``libx264`` path works everywhere else. ``STREAM_FFMPEG_ENCODER`` selects one.
+* ``libx264`` is the default software encoder for consistent WebRTC-compatible output.
+  ``STREAM_FFMPEG_ENCODER`` can select another installed encoder.
 * A dead RTSP socket is just a dead process: the supervisor restarts it with backoff, which is far
   easier to reason about than recovering an in-process encoder.
 
@@ -151,14 +151,13 @@ class _StderrCollector(threading.Thread):
 def build_ffmpeg_command(config: Config, rtsp_url: str) -> list[str]:
     """Builds the low-latency H.264 -> RTSP command.
 
-    Flags mirror the low-latency profile requested for the WebRTC path:
-    ``-preset ultrafast -tune zerolatency -g 30 -f rtsp -rtsp_transport tcp``.
+    Flags select WebRTC-compatible pixel format and low-latency x264 encoding.
     """
 
     width = config.stream_width
     height = config.stream_height
     fps = config.stream_fps
-    encoder = config.stream_ffmpeg_encoder or "libx264"
+    encoder = config.stream_ffmpeg_encoder or SOFTWARE_ENCODER
 
     command = [
         config.ffmpeg_path,
@@ -179,8 +178,6 @@ def build_ffmpeg_command(config: Config, rtsp_url: str) -> list[str]:
         # Output: H.264, keyframe every second, CBR-ish target bitrate.
         "-c:v",
         encoder,
-        "-pix_fmt",
-        "yuv420p",
         "-b:v",
         f"{config.stream_bitrate_kbps}k",
         "-maxrate",
@@ -191,8 +188,8 @@ def build_ffmpeg_command(config: Config, rtsp_url: str) -> list[str]:
         str(fps),
     ]
 
-    if encoder == "libx264":
-        # These two options only exist for libx264; h264_v4l2m2m rejects them.
+    command += ["-pix_fmt", "yuv420p"]
+    if encoder == SOFTWARE_ENCODER:
         command += ["-preset", "ultrafast", "-tune", "zerolatency"]
 
     command += [
