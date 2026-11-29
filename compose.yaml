@@ -138,8 +138,11 @@ services:
 
   mediamtx:
     image: bluenviron/mediamtx:latest
+    environment:
+      MTX_WEBRTCADDITIONALHOSTS: "${EDGE_LAN_BIND:-127.0.0.1}"
     ports:
       - "${EDGE_LAN_BIND:-127.0.0.1}:8554:8554"
+      - "${EDGE_LAN_BIND:-127.0.0.1}:8189:8189/udp"
     expose:
       - "8889"
     volumes:
