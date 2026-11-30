@@ -60,4 +60,28 @@ public sealed class DeviceController(
             TerminalDisplay.BlankLine(),
             now));
     }
+
+    /// <summary>Records that an alert terminal is reachable while MQTT is carrying alarm state.</summary>
+    [HttpPost("status")]
+    [ServiceFilter(typeof(PiApiKeyAuthFilter))]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    public async Task<IActionResult> Heartbeat(CancellationToken ct)
+    {
+        var providedKey = Request.Headers[PiApiKeyAuthFilter.HeaderName].ToString();
+        var apiKeyHash = PiApiKeyHasher.HashToHex(providedKey);
+
+        var isAlertTerminal = await dbContext.PiDevices
+            .AsNoTracking()
+            .AnyAsync(device => device.ApiKeyHash == apiKeyHash &&
+                                device.DeviceType == DeviceType.AlertTerminal,
+                ct);
+
+        if (!isAlertTerminal)
+        {
+            return Unauthorized(new { message = "A valid alert-terminal API key is required." });
+        }
+
+        return NoContent();
+    }
 }

@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Security_Camera_Backend.Models;
+using Security_Camera_Backend.Services;
 using Security_Camera_Backend.Services.Security;
 using Xunit;
 
@@ -144,6 +145,35 @@ public sealed class NotificationsAndDeviceEndpointsTests(IntegrationTestFactory 
         Assert.Equal(
             HttpStatusCode.Unauthorized,
             (await client.GetAsync("/api/device/status")).StatusCode);
+    }
+
+    [Fact]
+    public async Task DeviceHeartbeat_MakesTerminalOnlineAndRejectsCameraKey()
+    {
+        var system = await CreateSystemAsync(
+            alertEmail: null,
+            armed: false,
+            includeTerminal: true);
+
+        using var terminal = CreatePiClient(system.TerminalKey!);
+        using var camera = CreatePiClient(system.CameraKey);
+
+        Assert.Equal(HttpStatusCode.NoContent, (await terminal.PostAsync("/api/device/status", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await camera.PostAsync("/api/device/status", null)).StatusCode);
+
+        await using var scope = factory.Services.CreateAsyncScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<SecurityCameraBackendContext>();
+        var terminalLastSeen = await dbContext.PiDevices
+            .Where(device => device.SystemId == system.SystemId &&
+                             device.DeviceType == DeviceType.AlertTerminal)
+            .Select(device => device.LastSeenAt)
+            .SingleAsync();
+
+        Assert.NotNull(terminalLastSeen);
+        var status = await scope.ServiceProvider
+            .GetRequiredService<ISystemStatusService>()
+            .GetAsync(system.SystemId, CancellationToken.None);
+        Assert.True(status.AlertTerminal.Online);
     }
 
     private async Task WaitForAlarmToExpireAsync(HttpClient terminal)

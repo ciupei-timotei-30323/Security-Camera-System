@@ -52,6 +52,9 @@ pio device monitor -b 115200    # serial log
 - **HTTP fallback.** While MQTT is down, `GET /api/device/status` is polled every
   `FALLBACK_POLL_INTERVAL_MS` (15 s) with the alert-terminal API key in `X-Api-Key`. The backend
   rejects camera keys on this endpoint, so use a dedicated alert-terminal key.
+- **Presence heartbeat.** While Wi-Fi is connected, the terminal sends `POST /api/device/status`
+  every 5 seconds with the same API key, even when MQTT is healthy. This keeps the dashboard's
+  15-second online indicator current; MQTT itself carries alarm state, not device presence.
 
 ## TLS in production
 

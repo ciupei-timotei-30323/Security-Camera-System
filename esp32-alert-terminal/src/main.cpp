@@ -36,6 +36,7 @@ constexpr uint32_t WIFI_RETRY_MS = 5000;
 constexpr uint32_t MQTT_MIN_BACKOFF_MS = 2000;
 constexpr uint32_t MQTT_MAX_BACKOFF_MS = 60000;
 constexpr uint32_t HTTP_TIMEOUT_MS = 4000;
+constexpr uint32_t HEARTBEAT_INTERVAL_MS = 5000;
 constexpr uint32_t LCD_REFRESH_MS = 250;
 constexpr size_t MQTT_BUFFER_SIZE = 1024;
 
@@ -83,6 +84,7 @@ uint32_t lastRenderMs = 0;
 uint32_t mqttBackoffMs = MQTT_MIN_BACKOFF_MS;
 uint32_t nextMqttAttemptMs = 0;
 uint32_t nextWifiAttemptMs = 0;
+uint32_t nextHeartbeatMs = 0;
 uint32_t nextFallbackPollMs = 0;
 bool mqttWasConnected = false;
 
@@ -295,6 +297,28 @@ void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
 // HTTP fallback
 // ---------------------------------------------------------------------------------------------
 
+void sendHeartbeat() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  HTTPClient http;
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+
+  if (!http.begin(FALLBACK_STATUS_URL)) {
+    Serial.println("[http] heartbeat request could not be initialized");
+    return;
+  }
+
+  http.addHeader("X-Api-Key", FALLBACK_API_KEY);
+  const int status = http.POST("");
+  if (status != 204) {
+    Serial.printf("[http] heartbeat status=%d\n", status);
+  }
+  http.end();
+}
+
 void pollStatusFallback() {
   if (!FALLBACK_ENABLED || WiFi.status() != WL_CONNECTED) {
     return;
@@ -366,8 +390,7 @@ void ensureMqtt(uint32_t now) {
 
   Serial.printf("[mqtt] connecting to %s:%d (backoff %ums)\n", MQTT_HOST, MQTT_PORT, mqttBackoffMs);
 
-  const bool connected = mqtt.connect(
-      MQTT_CLIENT_ID, MQTT_USERNAME, MQTT_PASSWORD, alarmTopic, 1, true, "{\"alarm\":false}");
+  const bool connected = mqtt.connect(MQTT_CLIENT_ID, MQTT_USERNAME, MQTT_PASSWORD);
 
   if (connected) {
     Serial.println("[mqtt] connected");
@@ -444,6 +467,11 @@ void loop() {
   ensureWifi(now);
 
   if (WiFi.status() == WL_CONNECTED) {
+    if (now >= nextHeartbeatMs) {
+      nextHeartbeatMs = now + HEARTBEAT_INTERVAL_MS;
+      sendHeartbeat();
+    }
+
     ensureMqtt(now);
 
     if (mqtt.connected()) {
