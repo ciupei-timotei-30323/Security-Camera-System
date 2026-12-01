@@ -59,7 +59,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        camera = Camera()
+        camera = Camera(
+            backend=config.camera_backend,
+            device_index=config.camera_device_index,
+        )
     except Exception as exc:  # noqa: BLE001 - hardware/library may be absent
         logger.error(
             "camera_initialization_failed",

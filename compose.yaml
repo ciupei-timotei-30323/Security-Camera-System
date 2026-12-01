@@ -63,6 +63,7 @@ services:
       ExternalAuth__InternalSecret: ${INTERNAL_API_SECRET:-}
       ReverseProxy__TrustForwardedHeaders: "true"
       Cors__AllowedOrigins: ${Cors__AllowedOrigins:-}
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-}"
     ports:
       - "${EDGE_LAN_BIND:-127.0.0.1}:8080:8080"
     networks:

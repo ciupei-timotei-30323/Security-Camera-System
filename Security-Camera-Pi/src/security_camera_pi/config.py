@@ -19,6 +19,10 @@ STREAM_MODE_WEBRTC = "webrtc"
 STREAM_MODE_MJPEG = "mjpeg"
 STREAM_MODES = (STREAM_MODE_WEBRTC, STREAM_MODE_MJPEG)
 
+CAMERA_BACKEND_AUTO = "auto"
+CAMERA_BACKENDS = (CAMERA_BACKEND_AUTO, "picamera2", "opencv")
+DEFAULT_CAMERA_DEVICE_INDEX = 0
+
 DEFAULT_STREAM_WIDTH = 1280
 DEFAULT_STREAM_HEIGHT = 720
 DEFAULT_STREAM_FPS = 15
@@ -132,6 +136,9 @@ class Config:
     queue_dir: Path = Path("offline_queue")
     request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
 
+    camera_backend: str = CAMERA_BACKEND_AUTO
+    camera_device_index: int = DEFAULT_CAMERA_DEVICE_INDEX
+
     # --- Live video path -------------------------------------------------------------------
     # ``webrtc`` pushes H.264/RTSP to MediaMTX; ``mjpeg`` keeps the original POST /api/camera/frame
     # loop. The event upload and offline queue are identical in both modes.
@@ -226,6 +233,13 @@ class Config:
                 f"STREAM_MODE must be one of {', '.join(STREAM_MODES)}; got {stream_mode!r}"
             )
 
+        camera_backend = (_optional("CAMERA_BACKEND") or CAMERA_BACKEND_AUTO).lower()
+        if camera_backend not in CAMERA_BACKENDS:
+            raise ConfigError(
+                f"CAMERA_BACKEND must be one of {', '.join(CAMERA_BACKENDS)}; "
+                f"got {camera_backend!r}"
+            )
+
         system_id = _optional("SYSTEM_ID")
         rtsp_host = _optional("RTSP_HOST") or _backend_host(backend_url)
 
@@ -244,6 +258,10 @@ class Config:
             cooldown_seconds=cooldown_seconds,
             preview_interval=preview_interval,
             queue_max_mb=queue_max_mb,
+            camera_backend=camera_backend,
+            camera_device_index=_int(
+                "CAMERA_DEVICE_INDEX", DEFAULT_CAMERA_DEVICE_INDEX, minimum=0
+            ),
             stream_mode=stream_mode,
             system_id=system_id,
             stream_rtsp_url=_optional("STREAM_RTSP_URL"),

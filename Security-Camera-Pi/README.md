@@ -1,23 +1,27 @@
-# Security Camera Pi capture daemon
+# Security Camera capture daemon
 
-Raspberry Pi 5 camera daemon for the security camera backend. It watches the camera locally,
-uploads motion stills to `POST /api/events`, and pushes a low-resolution live preview to
-`POST /api/camera/frame`. The Pi never listens for inbound connections.
+Camera daemon for the Security Camera backend, designed for Raspberry Pi 5 and also supporting
+OpenCV/V4L2 cameras on Linux. It watches the camera locally, uploads motion stills to
+`POST /api/events`, and pushes a low-resolution live preview to `POST /api/camera/frame`. The
+device never listens for inbound connections.
 
 The daemon is deliberately stateless apart from `offline_queue/`:
 
 ```
-Picamera2
-  ├─ main RGB888 1920x1080 ──> JPEG q90 ──> POST /api/events
-  │                                  └─ transient failure ──> offline queue
-  ├─ main RGB888 1920x1080 ──> resize 640x360 ──> JPEG q60 ──> POST /api/camera/frame
-  └─ lores YUV420 640x360 ──> Y plane only ──> grayscale motion detector
+Picamera2 or OpenCV/V4L2
+  ├─ full-size BGR 1920x1080 ──> JPEG q90 ──> POST /api/events
+  │                                        └─ transient failure ──> offline queue
+  ├─ full-size BGR 1920x1080 ──> resize 640x360 ──> JPEG q60 ──> POST /api/camera/frame
+  └─ Picamera2 lores YUV420 / OpenCV BGR ──> 640x360 grayscale ──> motion detector
 ```
 
 ## Requirements
 
-- Raspberry Pi 5 with a supported Camera Module and Raspberry Pi OS 64-bit (Bookworm or newer).
+- Raspberry Pi 5 with a supported Camera Module and Raspberry Pi OS 64-bit (Bookworm or newer),
+  or Linux with an OpenCV-compatible camera such as `/dev/video0`.
 - Python 3.11+.
+- OpenCV is installed with the Python package. On x86_64 Linux, use a V4L2 camera such as
+  `/dev/video0` and configure `CAMERA_BACKEND=opencv`.
 - A reachable backend and a camera API key (`PiAuth__Systems__<systemId>`/`PiDevices`).
   The Compose stack publishes the backend on the edge server's LAN interface. Use the generated
   `BACKEND_URL=http://<edge-lan-ip>:8080`; the Pi and ESP32 communicate with the edge over the
@@ -39,6 +43,10 @@ python3 -m pip install --upgrade pip
 python3 -m pip install -e .
 ```
 
+For an x86_64 Linux laptop, install the package in a Python virtual environment, set
+`CAMERA_BACKEND=opencv` and `CAMERA_DEVICE_INDEX=0` in `.env`, and make sure the service user can
+access `/dev/video0`.
+
 Verify the camera before starting the daemon:
 
 ```bash
@@ -54,6 +62,8 @@ Copy `.env.example` to `.env` and edit it:
 |---|---|---|
 | `BACKEND_URL` | required | Backend origin on the edge LAN, for example `http://192.168.1.10:8080`; no trailing `/api` |
 | `API_KEY` | required | Camera kit key, sent as `X-Api-Key`; never logged |
+| `CAMERA_BACKEND` | `auto` | `auto` prefers Picamera2 and falls back to OpenCV when Picamera2 cannot be imported; `picamera2` and `opencv` force a backend |
+| `CAMERA_DEVICE_INDEX` | `0` | OpenCV device index (`0` commonly maps to `/dev/video0`) |
 | `MOTION_MIN_AREA` | `1500` | Largest contour area in the internal 320x180 motion image that counts as motion |
 | `COOLDOWN_SECONDS` | `8` | Motion is ignored for this long after a trigger |
 | `PREVIEW_INTERVAL` | `1` | Seconds between live-preview uploads |
@@ -61,7 +71,8 @@ Copy `.env.example` to `.env` and edit it:
 
 `MOTION_MIN_AREA` is field-tunable: increase it to ignore leaves/small pets, decrease it for
 distant motion. The daemon uses a 1920x1080 full-resolution still and a 640x360 lores stream by
-default.
+default. OpenCV captures are normalized to those same dimensions and continue through the existing
+JPEG, motion, and RTSP paths.
 
 ## Camera streams and JPEG encoding
 

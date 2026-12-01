@@ -25,8 +25,8 @@ export const FORWARDED_REQUEST_HEADERS = [
 ] as const;
 
 /**
- * Headers carrying the real client address. Only honoured when <c>TRUST_PROXY_HEADERS</c> is
- * enabled, because every one of them is client-controlled on a direct connection.
+ * Proxy headers are client-controlled on a direct connection. Only trust them when
+ * <c>TRUST_PROXY_HEADERS</c> confirms that a trusted proxy overwrites them.
  */
 const PROXY_CLIENT_IP_HEADERS = ["cf-connecting-ip", "x-real-ip"] as const;
 
@@ -85,10 +85,67 @@ export function normalizeHost(value: string | null | undefined): string | null {
   }
 
   try {
-    return new URL(`http://${first}`).host.toLowerCase();
+    const url = new URL(`http://${first}`);
+    if (
+      url.username ||
+      url.password ||
+      url.pathname !== "/" ||
+      url.search ||
+      url.hash
+    ) {
+      return null;
+    }
+    return url.host.toLowerCase();
   } catch {
     return null;
   }
+}
+
+function forwardedHostFromHeader(value: string | null): string | null {
+  const firstElement = value?.split(",", 1)[0];
+  if (!firstElement) {
+    return null;
+  }
+
+  const hostParameter = firstElement
+    .split(";")
+    .map((parameter) => parameter.trim())
+    .find((parameter) => /^host=/i.test(parameter));
+  if (!hostParameter) {
+    return null;
+  }
+
+  let host = hostParameter.slice(hostParameter.indexOf("=") + 1).trim();
+  if (host.startsWith('"') && host.endsWith('"')) {
+    host = host.slice(1, -1);
+  }
+  if (!host || /["\\\s]/.test(host)) {
+    return null;
+  }
+  return host;
+}
+
+function getTrustedForwardedHost(request: Request): string | null {
+  if (!trustProxyHeaders()) {
+    return null;
+  }
+
+  const rawForwardedHost = request.headers.get("x-forwarded-host")?.trim();
+  const standardForwardedHost = forwardedHostFromHeader(request.headers.get("forwarded"));
+  const candidates = [
+    ...(rawForwardedHost ? [rawForwardedHost] : []),
+    ...(standardForwardedHost ? [standardForwardedHost] : []),
+  ];
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  const normalized = candidates.map(normalizeHost);
+  const first = normalized[0];
+  if (!first || normalized.some((host) => host !== first)) {
+    return null;
+  }
+  return first;
 }
 
 /**
@@ -123,7 +180,14 @@ export function isOriginAcceptable(input: {
     return false;
   }
 
-  if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") {
+  if (
+    (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") ||
+    originUrl.username ||
+    originUrl.password ||
+    originUrl.pathname !== "/" ||
+    originUrl.search ||
+    originUrl.hash
+  ) {
     return false;
   }
 
@@ -149,7 +213,7 @@ export function isRequestOriginAllowed(
     method: request.method,
     origin: request.headers.get("origin"),
     host: request.headers.get("host"),
-    forwardedHost: request.headers.get("x-forwarded-host"),
+    forwardedHost: getTrustedForwardedHost(request),
     allowedOrigins,
   });
 }

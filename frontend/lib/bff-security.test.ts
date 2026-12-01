@@ -87,11 +87,13 @@ beforeEach(() => {
   process.env.CF_ACCESS_CLIENT_ID = "test-access-client-id";
   process.env.CF_ACCESS_CLIENT_SECRET = "test-access-client-secret";
   delete process.env.ALLOWED_ORIGINS;
+  delete process.env.TRUST_PROXY_HEADERS;
   delete process.env.COOKIE_SECURE;
 });
 
 afterEach(() => {
   globalThis.fetch = REAL_FETCH;
+  delete process.env.TRUST_PROXY_HEADERS;
 });
 
 // --- (a) device / ingestion routes can never be reached through the BFF -----------------------
@@ -256,6 +258,7 @@ test("proxy accepts same-origin and allowlisted-origin writes", async () => {
   assert.equal(sameOrigin.status, 200);
 
   process.env.ALLOWED_ORIGINS = "https://dashboard.example.com, https://other.example.com";
+  process.env.TRUST_PROXY_HEADERS = "true";
 
   const forwardedHost = await handleProxy(
     new Request("https://backend.internal/api/users", {
@@ -434,13 +437,14 @@ test("proxy uses the sealed tenant id to query the tenant registry", async () =>
 
 // --- local login always requires a tenant id unless factory IAM identifies the tenant --------
 
-function loginRequest(body: unknown): Request {
+function loginRequest(body: unknown, headers: Record<string, string> = {}): Request {
   return new Request("https://dashboard.example.com/api/auth/login", {
     method: "POST",
     headers: {
       host: "dashboard.example.com",
       origin: "https://dashboard.example.com",
       "content-type": "application/json",
+      ...headers,
     },
     body: JSON.stringify(body),
   });
@@ -471,6 +475,72 @@ test("login with a systemId routes through tenant registry and seals JWT into th
   assert.match(setCookie, /HttpOnly/i);
   assert.match(setCookie, /SameSite=lax/i);
   assert.match(setCookie, /Path=\//);
+});
+
+test("login accepts an allowlisted origin or a trusted forwarded public host", async () => {
+  const calls = captureFetch(() =>
+    jsonResponse(200, {
+      token: "backend-jwt-1",
+      expiresAtUtc: new Date(Date.now() + 600_000).toISOString(),
+      user: { id: 1, username: "admin", role: "Admin", systemId: "sys-001" },
+    }),
+  );
+  const body = { username: "admin", password: "secret", systemId: "sys-001" };
+  const publicOrigin = "https://cam.morannon.systems";
+
+  process.env.ALLOWED_ORIGINS = publicOrigin;
+  const allowlisted = await handleLogin(
+    loginRequest(body, { host: "security-camera.vercel.app", origin: publicOrigin }),
+  );
+  assert.equal(allowlisted.status, 200);
+
+  delete process.env.ALLOWED_ORIGINS;
+  process.env.TRUST_PROXY_HEADERS = "true";
+  const forwardedHost = await handleLogin(
+    loginRequest(body, {
+      host: "security-camera.vercel.app",
+      origin: publicOrigin,
+      "x-forwarded-host": "cam.morannon.systems",
+    }),
+  );
+  assert.equal(forwardedHost.status, 200);
+
+  const standardForwarded = await handleLogin(
+    loginRequest(body, {
+      host: "security-camera.vercel.app",
+      origin: publicOrigin,
+      forwarded: 'for=198.51.100.1;host="cam.morannon.systems";proto=https',
+    }),
+  );
+  assert.equal(standardForwarded.status, 200);
+  assert.equal(calls.length, 3);
+});
+
+test("login rejects untrusted or conflicting forwarded host headers", async () => {
+  const calls = captureFetch(() => jsonResponse(200, {}));
+  const publicOrigin = "https://cam.morannon.systems";
+  const body = { username: "admin", password: "secret", systemId: "sys-001" };
+
+  const untrusted = await handleLogin(
+    loginRequest(body, {
+      host: "security-camera.vercel.app",
+      origin: publicOrigin,
+      "x-forwarded-host": "cam.morannon.systems",
+    }),
+  );
+  assert.equal(untrusted.status, 403);
+
+  process.env.TRUST_PROXY_HEADERS = "true";
+  const conflicting = await handleLogin(
+    loginRequest(body, {
+      host: "security-camera.vercel.app",
+      origin: publicOrigin,
+      "x-forwarded-host": "cam.morannon.systems",
+      forwarded: "for=198.51.100.1;host=attacker.example;proto=https",
+    }),
+  );
+  assert.equal(conflicting.status, 403);
+  assert.equal(calls.length, 0);
 });
 
 test("local login without a systemId requires explicit tenant selection", async () => {
