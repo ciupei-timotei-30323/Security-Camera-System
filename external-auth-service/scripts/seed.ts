@@ -4,7 +4,7 @@ import { loadEnvFile } from "node:process";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
-import { hash } from "bcryptjs";
+import { hashPassword } from "../src/password.ts";
 
 // Load `.env` from the service root when it exists. Real environment variables always win
 // because loadEnvFile does not overwrite variables that are already set.
@@ -52,7 +52,7 @@ const migrationPath = fileURLToPath(
 await sql.query(await readFile(migrationPath, "utf8"));
 
 for (const kit of kits) {
-  const passwordHash = await hash(kit.password, 12);
+  const passwordHash = await hashPassword(kit.password);
   const piApiKeyHash = createHash("sha256").update(kit.piApiKey, "utf8").digest("hex").toUpperCase();
 
   await sql`

@@ -1,7 +1,7 @@
-import { compare, hash } from "bcryptjs";
 import { neon } from "@neondatabase/serverless";
 import { Hono } from "hono";
 import type { Context } from "hono";
+import { hashPassword, verifyPassword } from "./password.ts";
 
 export type ExternalAuthEnv = {
   DATABASE_URL?: string;
@@ -405,7 +405,14 @@ function createApp(dependencies: Dependencies = {}) {
 
     try {
       const kit = await store.findFactoryKit(body.username.trim());
-      if (!kit || !(await compare(body.password, kit.password_hash))) {
+      if (!kit) {
+        return c.json({ error: "Invalid factory admin credentials" }, 401);
+      }
+      const passwordVerification = await verifyPassword(body.password, kit.password_hash);
+      if (passwordVerification === "reprovision") {
+        return c.json({ error: "Factory admin credentials must be reprovisioned" }, 503);
+      }
+      if (passwordVerification !== "valid") {
         return c.json({ error: "Invalid factory admin credentials" }, 401);
       }
       return c.json({ systemId: kit.system_id, username: kit.admin_username });
@@ -510,7 +517,7 @@ function createApp(dependencies: Dependencies = {}) {
 
     try {
       const [passwordHash, piApiKeyHash, mqttCredentialsCiphertext] = await Promise.all([
-        hash(adminPassword, 12),
+        hashPassword(adminPassword),
         hashPiApiKey(piApiKey),
         encryptMqttCredentials(c, mqttUsername, mqttPassword),
       ]);

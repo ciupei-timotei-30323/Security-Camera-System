@@ -1,20 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createApp } from "../src/app.ts";
+import { hashPassword } from "../src/password.ts";
 
 const SECRET = "test-internal-secret";
 const READ_SECRET = "test-tenant-read-secret";
 const PROVISION_SECRET = "test-provision-secret";
 const KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)));
 
-function createHarness() {
+function createHarness(passwordHash = "$2b$12$invalid-hash-for-tests") {
   const stored: Array<Record<string, unknown>> = [];
   const app = createApp({
     storeFor: () => ({
       findFactoryKit: async (username) => ({
         system_id: "sys-001",
         admin_username: username,
-        password_hash: "$2b$12$invalid-hash-for-tests",
+        password_hash: passwordHash,
       }),
       findTenant: async (systemId) => ({
         system_id: systemId,
@@ -54,6 +55,43 @@ test("admin validation fails closed when the expected secret is missing", async 
     { DATABASE_URL: "postgresql://test", INTERNAL_API_SECRET: "" },
   );
   assert.equal(response.status, 503);
+});
+
+test("admin validation verifies PBKDF2 hashes and handles legacy bcrypt without running it", async () => {
+  const password = "a-strong-admin-password";
+  const passwordHash = await hashPassword(password);
+  assert.match(passwordHash, /^PBKDF2-SHA256\$12000\$/);
+
+  const { app } = createHarness(passwordHash);
+  const request = (candidate: string) =>
+    app.request(
+      "/api/internal/validate-admin",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...internalHeaders(SECRET) },
+        body: JSON.stringify({ username: "admin", password: candidate }),
+      },
+      { DATABASE_URL: "postgresql://test", INTERNAL_API_SECRET: SECRET },
+    );
+
+  const valid = await request(password);
+  assert.equal(valid.status, 200);
+  assert.deepEqual(await valid.json(), { systemId: "sys-001", username: "admin" });
+  assert.equal((await request("incorrect-password")).status, 401);
+
+  const legacy = await createHarness().app.request(
+    "/api/internal/validate-admin",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...internalHeaders(SECRET) },
+      body: JSON.stringify({ username: "admin", password }),
+    },
+    { DATABASE_URL: "postgresql://test", INTERNAL_API_SECRET: SECRET },
+  );
+  assert.equal(legacy.status, 503);
+  assert.deepEqual(await legacy.json(), {
+    error: "Factory admin credentials must be reprovisioned",
+  });
 });
 
 test("tenant config endpoint rejects an invalid read secret", async () => {

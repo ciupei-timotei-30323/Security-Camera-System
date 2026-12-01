@@ -248,9 +248,12 @@ def test_local_factory_network_provisioning_keeps_admin_secrets_off_edge(repo: P
     assert result.technician_env.path.stat().st_mode & 0o777 == 0o600
 
 
-@pytest.mark.parametrize("tunnel_source", ["env", "cloudflare"])
+@pytest.mark.parametrize(
+    ("tunnel_source", "system"),
+    [("env", "sys-001"), ("cloudflare", "sys-001"), ("stale-env", "sys-002")],
+)
 def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
-    repo: Path, monkeypatch, tunnel_source: str
+    repo: Path, monkeypatch, tunnel_source: str, system: str
 ) -> None:
     for key, value in {
         "CLOUDFLARE_API_TOKEN": "technician-api-token",
@@ -264,13 +267,16 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
         monkeypatch.setenv(key, value)
 
     root_env_path = repo / ".env"
-    if tunnel_source == "env":
+    if tunnel_source in ("env", "stale-env"):
+        existing_tunnel_id = "tunnel-123" if tunnel_source == "env" else "sys-001-tunnel"
+        existing_tunnel_token = "" if tunnel_source == "env" else "stale-sys-001-token"
         root_env_path.write_text(
             root_env_path.read_text(encoding="utf-8")
-            + "CLOUDFLARE_TUNNEL_ID=tunnel-123\nCLOUDFLARE_TUNNEL_TOKEN=\n",
+            + f"CLOUDFLARE_TUNNEL_ID={existing_tunnel_id}\n"
+            + f"CLOUDFLARE_TUNNEL_TOKEN={existing_tunnel_token}\n",
             encoding="utf-8",
         )
-    technician_path = repo / "dist/provisioning/sys-001/technician.env"
+    technician_path = repo / f"dist/provisioning/{system}/technician.env"
     technician_path.parent.mkdir(parents=True)
     technician_path.write_text(
         "CF_ACCESS_SERVICE_TOKEN_ID=access-token-123\n"
@@ -280,6 +286,7 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
     )
 
     calls: list[tuple[str, str, dict[str, object] | None]] = []
+    provision_payloads: list[dict[str, object]] = []
     existing_app_id = "fef97a1a-27c1-437d-8983-3679991505e9"
     policy_path = f"/accounts/account-123/access/apps/{existing_app_id}/policies"
     existing_policies = [
@@ -293,16 +300,16 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
     def fake_cloudflare(token: str, method: str, path: str, body=None):
         assert token == "technician-api-token"
         calls.append((method, path, body))
-        if method == "GET" and path.endswith("/cfd_tunnel?name=sys-001"):
-            return [{"id": "tunnel-123", "name": "sys-001"}]
+        if method == "GET" and path.endswith(f"/cfd_tunnel?name={system}"):
+            return [{"id": "tunnel-123", "name": system}]
         if method == "GET" and path.endswith("/cfd_tunnel/tunnel-123/token"):
             return "recovered-tunnel-token"
         if method == "GET" and "/dns_records?" in path:
             return []
         if method == "GET" and path.endswith(
-            "/access/apps?domain=sys-001-api%2Ecamera%2Eexample%2Ecom"
+            f"/access/apps?domain={system}-api%2Ecamera%2Eexample%2Ecom"
         ):
-            return [{"id": existing_app_id, "domain": "sys-001-api.camera.example.com"}]
+            return [{"id": existing_app_id, "domain": f"{system}-api.camera.example.com"}]
         if method == "GET" and path.endswith(policy_path):
             return existing_policies
         if method == "PUT" and path.endswith(f"{policy_path}/policy-123"):
@@ -310,10 +317,19 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
         return {}
 
     monkeypatch.setattr(init_env, "cloudflare_api", fake_cloudflare)
-    monkeypatch.setattr(init_env, "worker_provision_request", lambda *args: None)
+    def fake_worker(_url, _secret, payload):
+        provision_payloads.append(payload)
+        if tunnel_source == "stale-env" and len(provision_payloads) == 1:
+            raise RuntimeError("simulated Worker provisioning failure")
 
-    provision(repo, ["sys-001"], provision=True)
-    provision(repo, ["sys-001"], provision=True)
+    monkeypatch.setattr(init_env, "worker_provision_request", fake_worker)
+
+    if tunnel_source == "stale-env":
+        with pytest.raises(RuntimeError, match="simulated Worker provisioning failure"):
+            provision(repo, [system], provision=True)
+    else:
+        provision(repo, [system], provision=True)
+    provision(repo, [system], provision=True)
 
     root = EnvFile(root_env_path)
     technician = EnvFile(technician_path)
@@ -322,14 +338,14 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
     assert technician.get("CF_ACCESS_SERVICE_TOKEN_ID") == "access-token-123"
     app_lookup = (
         "GET",
-        "/accounts/account-123/access/apps?domain=sys-001-api%2Ecamera%2Eexample%2Ecom",
+        f"/accounts/account-123/access/apps?domain={system}-api%2Ecamera%2Eexample%2Ecom",
         None,
     )
     policy_update = (
         "PUT",
         f"/accounts/account-123/access/apps/{existing_app_id}/policies/policy-123",
         {
-            "name": "Vercel BFF sys-001",
+            "name": f"Vercel BFF {system}",
             "decision": "non_identity",
             "precedence": 1,
             "include": [{"service_token": {"token_id": "access-token-123"}}],
@@ -356,10 +372,27 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
         )
         for method, path, _ in calls
     )
-    if tunnel_source == "cloudflare":
-        assert ("GET", "/accounts/account-123/cfd_tunnel?name=sys-001", None) in calls
-    else:
-        assert not any(path.endswith("/cfd_tunnel?name=sys-001") for _, path, _ in calls)
+    assert (
+        "GET",
+        f"/accounts/account-123/cfd_tunnel?name={system}",
+        None,
+    ) in calls
+    tunnel_configs = [
+        body
+        for method, path, body in calls
+        if method == "PUT" and path.endswith("/cfd_tunnel/tunnel-123/configurations")
+    ]
+    assert len(tunnel_configs) == 2
+    assert tunnel_configs[0]["config"]["ingress"][0]["hostname"] == (
+        f"{system}-api.camera.example.com"
+    )
+    assert not any(
+        method == "POST" and path.endswith("/cfd_tunnel")
+        for method, path, _ in calls
+    )
+    if tunnel_source == "stale-env":
+        assert root.get("CLOUDFLARE_TUNNEL_ID") == "tunnel-123"
+        assert provision_payloads[0]["systemId"] == "sys-002"
 
 
 def test_provisioning_requires_single_site(repo: Path) -> None:

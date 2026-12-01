@@ -697,31 +697,30 @@ class Provisioner:
             "mqttWsUrl": f"wss://{mqtt_host}/mqtt",
         }
 
-        tunnel_id = self.root_env.get("CLOUDFLARE_TUNNEL_ID") or ""
-        if tunnel_id and not re.fullmatch(r"[A-Za-z0-9_-]+", tunnel_id):
-            die("CLOUDFLARE_TUNNEL_ID is invalid")
-        if not tunnel_id:
-            tunnels = self.cloudflare_result_list(
-                cloudflare_api(
-                    api_token,
-                    "GET",
-                    f"/accounts/{account_id}/cfd_tunnel?name={system}",
-                ),
-                "tunnel lookup",
+        previous_tunnel_id = self.root_env.get("CLOUDFLARE_TUNNEL_ID") or ""
+        tunnels = self.cloudflare_result_list(
+            cloudflare_api(
+                api_token,
+                "GET",
+                f"/accounts/{account_id}/cfd_tunnel?name={system}",
+            ),
+            "tunnel lookup",
+        )
+        tunnel = next((item for item in tunnels if item.get("name") == system), None)
+        if tunnel is None:
+            result = cloudflare_api(
+                api_token,
+                "POST",
+                f"/accounts/{account_id}/cfd_tunnel",
+                {"name": system, "config_src": "cloudflare"},
             )
-            tunnel = next((item for item in tunnels if item.get("name") == system), None)
-            if tunnel is None:
-                result = cloudflare_api(
-                    api_token,
-                    "POST",
-                    f"/accounts/{account_id}/cfd_tunnel",
-                    {"name": system, "config_src": "cloudflare"},
-                )
-                tunnel = self.cloudflare_result_object(result, "tunnel creation")
-            tunnel_id = str(tunnel.get("id") or "")
-            if not tunnel_id or not re.fullmatch(r"[A-Za-z0-9_-]+", tunnel_id):
-                raise RuntimeError("Cloudflare tunnel lookup or creation returned no tunnel id")
+            tunnel = self.cloudflare_result_object(result, "tunnel creation")
+        tunnel_id = str(tunnel.get("id") or "")
+        if not tunnel_id or not re.fullmatch(r"[A-Za-z0-9_-]+", tunnel_id):
+            raise RuntimeError("Cloudflare tunnel lookup or creation returned no tunnel id")
+        if tunnel_id != previous_tunnel_id:
             self.root_env.set("CLOUDFLARE_TUNNEL_ID", tunnel_id)
+            self.root_env.set("CLOUDFLARE_TUNNEL_TOKEN", "")
             write_secret_file(self.root_env.path, self.root_env.to_text())
             self.remember(self.root_env.path)
 

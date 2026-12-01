@@ -9,8 +9,8 @@ tenant registry in Neon PostgreSQL. Production runs on Cloudflare Workers:
 Customer edge Compose deployments do not run this service and never receive Neon credentials.
 
 `src/app.ts` contains all routes and reads Worker bindings from `c.env`, falling back to
-`process.env` in Node. The Neon serverless driver and `bcryptjs` are used so there are no native
-Node addons in the Worker bundle.
+`process.env` in Node. The Neon serverless driver sends SQL over HTTP `fetch`; passwords are hashed
+with Web Crypto PBKDF2 so password operations stay within the Workers CPU budget.
 
 ## Endpoints
 
@@ -35,9 +35,9 @@ The response contains no Pi API key. The edge backend keeps its own raw Pi key i
 
 The provisioning request includes the site ID, factory-admin username/password, Pi API key, public
 API/MediaMTX/MQTT URLs and the site's MQTT username/password. The Worker hashes the admin password
-with bcrypt, hashes the Pi API key with SHA-256, encrypts the MQTT credentials with AES-256-GCM,
-and upserts both `factory_kits` and `tenant_endpoints`. Neither submitted password nor Pi key is
-returned or logged.
+with PBKDF2-HMAC-SHA-256 (12,000 iterations), hashes the Pi API key with SHA-256, encrypts the MQTT
+credentials with AES-256-GCM, and upserts both `factory_kits` and `tenant_endpoints`. Neither
+submitted password nor Pi key is returned or logged.
 
 Keep the credentials separate:
 
@@ -67,6 +67,9 @@ production:
 
 Override them with `SEED_CAM_ADMIN_1_PASSWORD`, `SEED_CAM_ADMIN_2_PASSWORD`,
 `SEED_PI_API_KEY_SYS_001` and `SEED_PI_API_KEY_SYS_002` if needed.
+Existing bcrypt password hashes are not evaluated by the Worker because bcrypt exceeds its CPU
+limit; re-run local seeding for development accounts or provision the tenant again to replace an
+existing hash. Login returns an explicit `503` reprovisioning response for such legacy hashes.
 
 The root `compose.yaml` is the customer edge stack and does not include this service.
 `DATABASE_URL` belongs only to the cloud Worker (or a developer's local Worker process).
