@@ -1,0 +1,2 @@
+[console_scripts]
+security-camera-pi = security_camera_pi.__main__:main

@@ -1,0 +1,7 @@
+numpy>=1.26
+opencv-python-headless>=4.8
+python-dotenv>=1.0
+requests>=2.31
+
+[test]
+pytest>=8

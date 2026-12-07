@@ -182,14 +182,19 @@ def test_local_factory_network_provisioning_keeps_admin_secrets_off_edge(repo: P
         assert token == "technician-api-token"
         calls.append((method, path, body))
         if method == "POST" and path.endswith("/cfd_tunnel"):
-            return {"id": "tunnel-123"}
+            return {"id": "tunnel-123", "name": "sys-001"}
         if method == "GET" and path.endswith("/cfd_tunnel?name=sys-001"):
             return []
         if path.endswith("/cfd_tunnel/tunnel-123/token"):
             return "tunnel-token"
+        if method == "GET" and path.endswith(
+            "/access/service_tokens?name=security-camera-bff"
+        ):
+            return []
         if method == "POST" and path.endswith("/access/service_tokens"):
             return {
-                "id": "access-token-123",
+                "id": "shared-access-token-123",
+                "name": "security-camera-bff",
                 "client_id": "client-id",
                 "client_secret": "client-secret",
             }
@@ -219,10 +224,12 @@ def test_local_factory_network_provisioning_keeps_admin_secrets_off_edge(repo: P
     assert root.get("CLOUDFLARE_TUNNEL_TOKEN") == "tunnel-token"
     assert root.get("DB_URL").startswith("Host=postgres;")
     assert root.get("CLOUDFLARE_API_TOKEN") is None
-    assert technician.get("CF_ACCESS_CLIENT_SECRET") == "client-secret"
+    assert technician.get("CLOUDFLARE_TUNNEL_ID") == "tunnel-123"
+    assert technician.get("CLOUDFLARE_TUNNEL_TOKEN") == "tunnel-token"
     assert technician.get("FACTORY_ADMIN_PASSWORD")
     assert frontend.get("CF_ACCESS_CLIENT_ID") == "client-id"
     assert frontend.get("CF_ACCESS_CLIENT_SECRET") == "client-secret"
+    assert frontend.get("CF_ACCESS_SERVICE_TOKEN_ID") == "shared-access-token-123"
     assert "technician-api-token" not in (repo / ".env").read_text(encoding="utf-8")
     assert provision_payloads[0]["backendUrl"] == "https://sys-001-api.camera.example.com"
     assert provision_payloads[0]["mediamtxUrl"] == "https://sys-001-cam.camera.example.com"
@@ -240,12 +247,12 @@ def test_local_factory_network_provisioning_keeps_admin_secrets_off_edge(repo: P
             "name": "Vercel BFF sys-001",
             "decision": "non_identity",
             "precedence": 1,
-            "include": [{"service_token": {"token_id": "access-token-123"}}],
+            "include": [{"service_token": {"token_id": "shared-access-token-123"}}],
         }
     ]
-    assert technician.get("CF_ACCESS_SERVICE_TOKEN_ID") == "access-token-123"
     assert result.technician_env is not None
     assert result.technician_env.path.stat().st_mode & 0o777 == 0o600
+    assert result.frontend_env.path.stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize(
@@ -284,6 +291,14 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
         "CF_ACCESS_CLIENT_SECRET=client-secret\n",
         encoding="utf-8",
     )
+    frontend_path = repo / "frontend" / ".env.local"
+    frontend_path.parent.mkdir(parents=True, exist_ok=True)
+    frontend_path.write_text(
+        "CF_ACCESS_SERVICE_TOKEN_ID=shared-access-token-123\n"
+        "CF_ACCESS_CLIENT_ID=shared-client-id\n"
+        "CF_ACCESS_CLIENT_SECRET=shared-client-secret\n",
+        encoding="utf-8",
+    )
 
     calls: list[tuple[str, str, dict[str, object] | None]] = []
     provision_payloads: list[dict[str, object]] = []
@@ -293,7 +308,7 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
         {
             "id": "policy-123",
             "decision": "non_identity",
-            "include": [{"service_token": "access-token-123"}],
+            "include": [{"service_token": "shared-access-token-123"}],
         }
     ]
 
@@ -304,6 +319,14 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
             return [{"id": "tunnel-123", "name": system}]
         if method == "GET" and path.endswith("/cfd_tunnel/tunnel-123/token"):
             return "recovered-tunnel-token"
+        if method == "GET" and path.endswith(
+            "/access/service_tokens?name=security-camera-bff"
+        ):
+            return [{
+                "id": "shared-access-token-123",
+                "name": "security-camera-bff",
+                "client_id": "shared-client-id",
+            }]
         if method == "GET" and "/dns_records?" in path:
             return []
         if method == "GET" and path.endswith(
@@ -333,8 +356,12 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
 
     root = EnvFile(root_env_path)
     technician = EnvFile(technician_path)
-    assert root.get("CLOUDFLARE_TUNNEL_ID") == "tunnel-123"
-    assert root.get("CLOUDFLARE_TUNNEL_TOKEN") == "recovered-tunnel-token"
+    if tunnel_source == "env":
+        assert root.get("CLOUDFLARE_TUNNEL_ID") == "tunnel-123"
+        assert root.get("CLOUDFLARE_TUNNEL_TOKEN") == "recovered-tunnel-token"
+    elif tunnel_source == "stale-env":
+        assert root.get("CLOUDFLARE_TUNNEL_ID") == "sys-001-tunnel"
+        assert root.get("CLOUDFLARE_TUNNEL_TOKEN") == "stale-sys-001-token"
     assert technician.get("CF_ACCESS_SERVICE_TOKEN_ID") == "access-token-123"
     app_lookup = (
         "GET",
@@ -348,7 +375,7 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
             "name": f"Vercel BFF {system}",
             "decision": "non_identity",
             "precedence": 1,
-            "include": [{"service_token": {"token_id": "access-token-123"}}],
+            "include": [{"service_token": {"token_id": "shared-access-token-123"}}],
         },
     )
     assert app_lookup in calls
@@ -391,8 +418,187 @@ def test_provision_retry_reuses_cloudflare_resources_and_recovers_tunnel_token(
         for method, path, _ in calls
     )
     if tunnel_source == "stale-env":
-        assert root.get("CLOUDFLARE_TUNNEL_ID") == "tunnel-123"
         assert provision_payloads[0]["systemId"] == "sys-002"
+
+
+def test_sequential_tenants_use_distinct_tunnels_and_one_shared_bff_token(
+    repo: Path, monkeypatch
+) -> None:
+    for key, value in {
+        "CLOUDFLARE_API_TOKEN": "technician-api-token",
+        "CLOUDFLARE_ACCOUNT_ID": "account-123",
+        "CLOUDFLARE_ZONE_ID": "zone-123",
+        "PUBLIC_DOMAIN": "camera.example.com",
+        "PROVISIONING_API_SECRET": "provisioning-secret",
+        "TENANT_CONFIG_READ_SECRET": "tenant-read-secret",
+        "INTERNAL_API_SECRET": "internal-secret",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    calls: list[tuple[str, str, dict[str, object] | None]] = []
+    shared_tokens: list[dict[str, str]] = []
+    tunnel_ids = {"sys-001": "tunnel-001", "sys-002": "tunnel-002"}
+    provision_payloads: list[dict[str, object]] = []
+
+    def fake_cloudflare(token: str, method: str, path: str, body=None):
+        assert token == "technician-api-token"
+        calls.append((method, path, body))
+        if method == "GET" and "/cfd_tunnel?name=" in path:
+            return []
+        if method == "POST" and path.endswith("/cfd_tunnel"):
+            assert body is not None
+            system = str(body["name"])
+            return {"id": tunnel_ids[system], "name": system}
+        if method == "GET" and path.endswith("/token"):
+            tunnel_id = path.rsplit("/", 2)[-2]
+            return f"token-for-{tunnel_id}"
+        if path.endswith("/access/service_tokens?name=security-camera-bff") and method == "GET":
+            return list(shared_tokens)
+        if path.endswith("/access/service_tokens") and method == "POST":
+            shared = {
+                "id": "shared-bff-token",
+                "name": "security-camera-bff",
+                "client_id": "shared-client-id",
+                "client_secret": "shared-client-secret",
+            }
+            shared_tokens.append(shared)
+            return shared
+        if method == "GET" and "/dns_records?" in path:
+            return []
+        if method == "GET" and "/access/apps?domain=" in path:
+            return []
+        if method == "POST" and path.endswith("/access/apps"):
+            assert body is not None
+            return {
+                "id": f"app-{body['domain'].split('-')[0]}",
+                "domain": body["domain"],
+            }
+        if method == "GET" and path.endswith("/policies"):
+            return []
+        return {}
+
+    monkeypatch.setattr(init_env, "cloudflare_api", fake_cloudflare)
+    monkeypatch.setattr(
+        init_env,
+        "worker_provision_request",
+        lambda _url, _secret, payload: provision_payloads.append(payload),
+    )
+
+    provision(repo, ["sys-001"], provision=True)
+    provision(repo, ["sys-002"], provision=True)
+
+    state_001 = EnvFile(repo / "dist/provisioning/sys-001/technician.env")
+    state_002 = EnvFile(repo / "dist/provisioning/sys-002/technician.env")
+    frontend = EnvFile(repo / "frontend/.env.local")
+    root = EnvFile(repo / ".env")
+    assert state_001.get("CLOUDFLARE_TUNNEL_ID") == "tunnel-001"
+    assert state_001.get("CLOUDFLARE_TUNNEL_TOKEN") == "token-for-tunnel-001"
+    assert state_002.get("CLOUDFLARE_TUNNEL_ID") == "tunnel-002"
+    assert state_002.get("CLOUDFLARE_TUNNEL_TOKEN") == "token-for-tunnel-002"
+    assert root.get("CLOUDFLARE_TUNNEL_ID") == "tunnel-001"
+    assert root.get("CLOUDFLARE_TUNNEL_TOKEN") == "token-for-tunnel-001"
+    assert frontend.get("CF_ACCESS_SERVICE_TOKEN_ID") == "shared-bff-token"
+    assert frontend.get("CF_ACCESS_CLIENT_ID") == "shared-client-id"
+    assert frontend.get("CF_ACCESS_CLIENT_SECRET") == "shared-client-secret"
+    assert len(shared_tokens) == 1
+    assert [payload["systemId"] for payload in provision_payloads] == ["sys-001", "sys-002"]
+
+    tunnel_config_targets = [
+        path.split("/cfd_tunnel/", 1)[1].split("/", 1)[0]
+        for method, path, _ in calls
+        if method == "PUT" and "/cfd_tunnel/" in path and path.endswith("/configurations")
+    ]
+    assert tunnel_config_targets == ["tunnel-001", "tunnel-002"]
+    dns_creates = [
+        body
+        for method, path, body in calls
+        if method == "POST" and "/dns_records" in path
+    ]
+    assert len(dns_creates) == 6
+    assert {
+        (record["name"], record["content"])
+        for record in dns_creates
+    } == {
+        (f"{system}-{kind}.camera.example.com", f"{tunnel_ids[system]}.cfargotunnel.com")
+        for system in ("sys-001", "sys-002")
+        for kind in ("api", "cam", "mqtt")
+    }
+
+    policy_bodies = [
+        body
+        for method, path, body in calls
+        if method == "POST" and path.endswith("/policies")
+    ]
+    assert len(policy_bodies) == 2
+    assert all(
+        body["include"] == [{"service_token": {"token_id": "shared-bff-token"}}]
+        for body in policy_bodies
+    )
+
+
+def test_tunnel_id_collision_aborts_before_ingress_or_dns_mutation(
+    repo: Path, monkeypatch
+) -> None:
+    for key, value in {
+        "CLOUDFLARE_API_TOKEN": "technician-api-token",
+        "CLOUDFLARE_ACCOUNT_ID": "account-123",
+        "CLOUDFLARE_ZONE_ID": "zone-123",
+        "PUBLIC_DOMAIN": "camera.example.com",
+        "PROVISIONING_API_SECRET": "provisioning-secret",
+        "TENANT_CONFIG_READ_SECRET": "tenant-read-secret",
+        "INTERNAL_API_SECRET": "internal-secret",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    owner_state = repo / "dist/provisioning/sys-001/technician.env"
+    owner_state.parent.mkdir(parents=True)
+    owner_state.write_text("CLOUDFLARE_TUNNEL_ID=tunnel-shared\n", encoding="utf-8")
+    calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+    def fake_cloudflare(token: str, method: str, path: str, body=None):
+        assert token == "technician-api-token"
+        calls.append((method, path, body))
+        if method == "GET" and path.endswith("/cfd_tunnel?name=sys-002"):
+            return [{"id": "tunnel-shared", "name": "sys-002"}]
+        return {}
+
+    monkeypatch.setattr(init_env, "cloudflare_api", fake_cloudflare)
+
+    with pytest.raises(RuntimeError, match="already recorded for sys-001"):
+        provision(repo, ["sys-002"], provision=True)
+
+    assert not any(method in {"PUT", "POST"} for method, _, _ in calls)
+
+
+def test_wrong_named_tunnel_aborts_before_ingress_or_dns_mutation(
+    repo: Path, monkeypatch
+) -> None:
+    for key, value in {
+        "CLOUDFLARE_API_TOKEN": "technician-api-token",
+        "CLOUDFLARE_ACCOUNT_ID": "account-123",
+        "CLOUDFLARE_ZONE_ID": "zone-123",
+        "PUBLIC_DOMAIN": "camera.example.com",
+        "PROVISIONING_API_SECRET": "provisioning-secret",
+        "TENANT_CONFIG_READ_SECRET": "tenant-read-secret",
+        "INTERNAL_API_SECRET": "internal-secret",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    calls: list[tuple[str, str, dict[str, object] | None]] = []
+
+    def fake_cloudflare(token: str, method: str, path: str, body=None):
+        assert token == "technician-api-token"
+        calls.append((method, path, body))
+        if method == "GET" and path.endswith("/cfd_tunnel?name=sys-002"):
+            return [{"id": "tunnel-001", "name": "sys-001"}]
+        return {}
+
+    monkeypatch.setattr(init_env, "cloudflare_api", fake_cloudflare)
+
+    with pytest.raises(RuntimeError, match="non-matching tunnels"):
+        provision(repo, ["sys-002"], provision=True)
+
+    assert not any(method in {"PUT", "POST"} for method, _, _ in calls)
 
 
 def test_provisioning_requires_single_site(repo: Path) -> None:

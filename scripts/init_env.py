@@ -7,6 +7,8 @@ Generates and keeps in sync:
     frontend/.env.local               local `next dev`; BFF/Worker connection settings
     dist/devices/<systemId>/pi.env    Security-Camera-Pi settings
     dist/devices/<systemId>/config.h  esp32-alert-terminal config (X-Api-Key, MQTT, Wi-Fi)
+    dist/provisioning/<systemId>/technician.env
+                                      factory-admin credentials and that tenant's tunnel state
 
 Design rules (see Security-Camera-Backend/Services/Security/ProductionSecretValidator.cs):
 
@@ -21,6 +23,8 @@ Design rules (see Security-Camera-Backend/Services/Security/ProductionSecretVali
   technician-stored factory-admin password.
 * Neon and Cloudflare administrator credentials are never written to edge files. The optional
   `--provision` workflow reads them from the technician's process environment.
+* Cloudflare tunnel IDs/tokens are tenant-scoped; the BFF Access service token is shared in
+  `frontend/.env.local`.
 * Only values that cannot be generated are prompted for: external-auth Worker URL, LAN address,
   Wi-Fi credentials, and the dashboard URL. A prompt is skipped when a usable value already
   exists, and `--non-interactive` never prompts.
@@ -480,6 +484,13 @@ class Provisioner:
 
         self.root_env = EnvFile(self.root / ".env")
         self.frontend_env = EnvFile(self.root / "frontend" / ".env.local")
+        self.root_system_before_provision = self.root_env.get("SYSTEM_ID") or self.root_env.get(
+            "PiAuth__DefaultSystemId"
+        )
+        self.root_tunnel_id_before_provision = self.root_env.get("CLOUDFLARE_TUNNEL_ID") or ""
+        self.root_tunnel_token_before_provision = (
+            self.root_env.get("CLOUDFLARE_TUNNEL_TOKEN") or ""
+        )
         self.technician_env: EnvFile | None = None
         self.dist_dir = self.root / "dist" / "devices"
         self.pi_envs = {
@@ -629,6 +640,127 @@ class Provisioner:
         write_secret_file(self.technician_env.path, self.technician_env.to_text())
         self.remember(self.technician_env.path)
 
+    def persist_frontend_env(self) -> None:
+        write_secret_file(self.frontend_env.path, self.frontend_env.to_text())
+        self.remember(self.frontend_env.path)
+
+    def assert_tunnel_id_is_unclaimed(self, system: str, tunnel_id: str) -> None:
+        state_dir = self.root / "dist" / "provisioning"
+        if not state_dir.exists():
+            return
+        for state_path in state_dir.glob("*/technician.env"):
+            owner = state_path.parent.name
+            if owner == system:
+                continue
+            recorded_id = EnvFile(state_path).get("CLOUDFLARE_TUNNEL_ID")
+            if recorded_id == tunnel_id:
+                raise RuntimeError(
+                    f"Cloudflare tunnel {tunnel_id} is already recorded for {owner}; "
+                    f"refusing to configure it for {system}"
+                )
+
+    def resolve_shared_bff_access_token(self, api_token: str, account_id: str) -> str:
+        shared_name = "security-camera-bff"
+        credential_sources: list[dict[str, str]] = []
+        process_values = {
+            key: os.environ.get(key, "").strip()
+            for key in (
+                "CF_ACCESS_SERVICE_TOKEN_ID",
+                "CF_ACCESS_CLIENT_ID",
+                "CF_ACCESS_CLIENT_SECRET",
+            )
+        }
+        frontend_values = {
+            key: self.frontend_env.get(key) or ""
+            for key in (
+                "CF_ACCESS_SERVICE_TOKEN_ID",
+                "CF_ACCESS_CLIENT_ID",
+                "CF_ACCESS_CLIENT_SECRET",
+            )
+        }
+        merged_values = {
+            key: process_values[key] or frontend_values[key]
+            for key in process_values
+        }
+        credential_sources.append(merged_values)
+        credential_sources.extend((process_values, frontend_values))
+
+        state_dir = self.root / "dist" / "provisioning"
+        if state_dir.exists():
+            for state_path in sorted(state_dir.glob("*/technician.env")):
+                state = EnvFile(state_path)
+                credential_sources.append({
+                    key: state.get(key) or ""
+                    for key in (
+                        "CF_ACCESS_SERVICE_TOKEN_ID",
+                        "CF_ACCESS_CLIENT_ID",
+                        "CF_ACCESS_CLIENT_SECRET",
+                    )
+                })
+
+        tokens = self.cloudflare_result_list(
+            cloudflare_api(
+                api_token,
+                "GET",
+                f"/accounts/{account_id}/access/service_tokens?name={shared_name}",
+            ),
+            "service-token lookup",
+        )
+        shared_tokens = [token for token in tokens if token.get("name") == shared_name]
+        if len(shared_tokens) > 1:
+            raise RuntimeError(
+                "Multiple Cloudflare Access service tokens are named security-camera-bff; "
+                "resolve the duplicate before provisioning"
+            )
+
+        if shared_tokens:
+            token = shared_tokens[0]
+            token_id = str(token.get("id") or "")
+            client_id = str(token.get("client_id") or "")
+            for source in credential_sources:
+                source_id = source.get("CF_ACCESS_SERVICE_TOKEN_ID", "")
+                source_client_id = source.get("CF_ACCESS_CLIENT_ID", "")
+                client_secret = source.get("CF_ACCESS_CLIENT_SECRET", "")
+                if (
+                    source_client_id
+                    and client_secret
+                    and (not source_id or source_id == token_id)
+                    and (not client_id or source_client_id == client_id)
+                ):
+                    break
+            else:
+                raise RuntimeError(
+                    "The shared Cloudflare Access token exists, but its client credentials "
+                    "are unavailable or do not match. Set CF_ACCESS_CLIENT_ID and "
+                    "CF_ACCESS_CLIENT_SECRET for security-camera-bff."
+                )
+        else:
+            token = self.cloudflare_result_object(
+                cloudflare_api(
+                    api_token,
+                    "POST",
+                    f"/accounts/{account_id}/access/service_tokens",
+                    {"name": shared_name, "duration": "8760h"},
+                ),
+                "shared service-token creation",
+            )
+            token_id = str(token.get("id") or "")
+            client_id = str(token.get("client_id") or "")
+            client_secret = str(token.get("client_secret") or "")
+            if token.get("name") != shared_name or not (
+                token_id and client_id and client_secret
+            ):
+                raise RuntimeError("Cloudflare shared service-token response was incomplete")
+
+        if not token_id or not client_id or not client_secret:
+            raise RuntimeError("Cloudflare shared service-token credentials are incomplete")
+
+        self.frontend_env.set("CF_ACCESS_SERVICE_TOKEN_ID", token_id)
+        self.frontend_env.set("CF_ACCESS_CLIENT_ID", client_id)
+        self.frontend_env.set("CF_ACCESS_CLIENT_SECRET", client_secret)
+        self.persist_frontend_env()
+        return token_id
+
     @staticmethod
     def cloudflare_result_object(result: object, action: str) -> dict[str, object]:
         if not isinstance(result, dict):
@@ -697,7 +829,6 @@ class Provisioner:
             "mqttWsUrl": f"wss://{mqtt_host}/mqtt",
         }
 
-        previous_tunnel_id = self.root_env.get("CLOUDFLARE_TUNNEL_ID") or ""
         tunnels = self.cloudflare_result_list(
             cloudflare_api(
                 api_token,
@@ -706,8 +837,26 @@ class Provisioner:
             ),
             "tunnel lookup",
         )
-        tunnel = next((item for item in tunnels if item.get("name") == system), None)
+        matching_tunnels = [item for item in tunnels if item.get("name") == system]
+        if len(matching_tunnels) > 1:
+            raise RuntimeError(
+                f"Cloudflare returned multiple tunnels named {system}; "
+                "resolve the duplicate before provisioning"
+            )
+        tunnel = matching_tunnels[0] if matching_tunnels else None
         if tunnel is None:
+            if tunnels:
+                returned_names = sorted(str(item.get("name") or "<unnamed>") for item in tunnels)
+                raise RuntimeError(
+                    f"Cloudflare tunnel lookup for {system} returned non-matching tunnels "
+                    f"({', '.join(returned_names)}); refusing to use or modify them"
+                )
+            if tech.get("CLOUDFLARE_TUNNEL_ID"):
+                raise RuntimeError(
+                    f"Tunnel state for {system} records an existing tunnel, but Cloudflare "
+                    "did not return a tunnel with that exact name; refusing to create or "
+                    "modify another tunnel"
+                )
             result = cloudflare_api(
                 api_token,
                 "POST",
@@ -715,14 +864,21 @@ class Provisioner:
                 {"name": system, "config_src": "cloudflare"},
             )
             tunnel = self.cloudflare_result_object(result, "tunnel creation")
+        if tunnel.get("name") != system:
+            raise RuntimeError(
+                f"Cloudflare returned tunnel {tunnel.get('name')!r} while provisioning "
+                f"{system}; refusing to modify it"
+            )
         tunnel_id = str(tunnel.get("id") or "")
         if not tunnel_id or not re.fullmatch(r"[A-Za-z0-9_-]+", tunnel_id):
             raise RuntimeError("Cloudflare tunnel lookup or creation returned no tunnel id")
-        if tunnel_id != previous_tunnel_id:
-            self.root_env.set("CLOUDFLARE_TUNNEL_ID", tunnel_id)
-            self.root_env.set("CLOUDFLARE_TUNNEL_TOKEN", "")
-            write_secret_file(self.root_env.path, self.root_env.to_text())
-            self.remember(self.root_env.path)
+        recorded_tunnel_id = tech.get("CLOUDFLARE_TUNNEL_ID") or ""
+        if recorded_tunnel_id and recorded_tunnel_id != tunnel_id:
+            raise RuntimeError(
+                f"Cloudflare tunnel {system} has ID {tunnel_id}, but its saved state records "
+                f"{recorded_tunnel_id}; refusing to modify it"
+            )
+        self.assert_tunnel_id_is_unclaimed(system, tunnel_id)
 
         ingress = [
             {"hostname": api_host, "service": DEFAULT_TUNNEL_API_SERVICE},
@@ -730,6 +886,22 @@ class Provisioner:
             {"hostname": mqtt_host, "service": DEFAULT_TUNNEL_MQTT_SERVICE},
             {"service": "http_status:404"},
         ]
+        tunnel_token = tech.get("CLOUDFLARE_TUNNEL_TOKEN") or ""
+        if not tunnel_token:
+            tunnel_token_result = cloudflare_api(
+                api_token,
+                "GET",
+                f"/accounts/{account_id}/cfd_tunnel/{tunnel_id}/token",
+            )
+            if not isinstance(tunnel_token_result, str) or not tunnel_token_result:
+                raise RuntimeError("Cloudflare tunnel token response was empty or invalid")
+            tunnel_token = tunnel_token_result
+        tech.set("CLOUDFLARE_TUNNEL_ID", tunnel_id)
+        tech.set("CLOUDFLARE_TUNNEL_TOKEN", tunnel_token)
+        self.persist_technician_env()
+
+        access_token_id = self.resolve_shared_bff_access_token(api_token, account_id)
+
         cloudflare_api(
             api_token,
             "PUT",
@@ -766,47 +938,6 @@ class Provisioner:
                 )
             else:
                 cloudflare_api(api_token, "POST", f"/zones/{zone_id}/dns_records", dns_record)
-
-        tunnel_token = self.root_env.get("CLOUDFLARE_TUNNEL_TOKEN") or ""
-        if not tunnel_token:
-            tunnel_token_result = cloudflare_api(
-                api_token,
-                "GET",
-                f"/accounts/{account_id}/cfd_tunnel/{tunnel_id}/token",
-            )
-            if not isinstance(tunnel_token_result, str) or not tunnel_token_result:
-                raise RuntimeError("Cloudflare tunnel token response was empty or invalid")
-            tunnel_token = tunnel_token_result
-            self.root_env.set("CLOUDFLARE_TUNNEL_TOKEN", tunnel_token)
-            write_secret_file(self.root_env.path, self.root_env.to_text())
-            self.remember(self.root_env.path)
-
-        access_token_id = tech.get("CF_ACCESS_SERVICE_TOKEN_ID") or ""
-        access_client_id = tech.get("CF_ACCESS_CLIENT_ID") or ""
-        access_client_secret = tech.get("CF_ACCESS_CLIENT_SECRET") or ""
-        if not access_token_id:
-            service_token = self.cloudflare_result_object(
-                cloudflare_api(
-                    api_token,
-                    "POST",
-                    f"/accounts/{account_id}/access/service_tokens",
-                    {"name": f"security-camera-bff-{system}", "duration": "8760h"},
-                ),
-                "service-token creation",
-            )
-            access_token_id = str(service_token.get("id") or "")
-            access_client_id = str(service_token.get("client_id") or "")
-            access_client_secret = str(service_token.get("client_secret") or "")
-            if not (access_token_id and access_client_id and access_client_secret):
-                raise RuntimeError("Cloudflare service-token response was incomplete")
-            tech.set("CF_ACCESS_SERVICE_TOKEN_ID", access_token_id)
-            tech.set("CF_ACCESS_CLIENT_ID", access_client_id)
-            tech.set("CF_ACCESS_CLIENT_SECRET", access_client_secret)
-            self.persist_technician_env()
-        elif not (access_client_id and access_client_secret):
-            raise RuntimeError(
-                "Cloudflare Access service-token credentials are incomplete in technician.env"
-            )
 
         apps = self.cloudflare_result_list(
             cloudflare_api(
@@ -893,11 +1024,23 @@ class Provisioner:
                 policy_payload,
             )
 
-        self.root_env.set("CLOUDFLARE_TUNNEL_TOKEN", tunnel_token)
-        tech.set("CF_ACCESS_SERVICE_TOKEN_ID", access_token_id)
-        self.persist_technician_env()
-        self.frontend_env.set("CF_ACCESS_CLIENT_ID", access_client_id)
-        self.frontend_env.set("CF_ACCESS_CLIENT_SECRET", access_client_secret)
+        root_tunnel_belongs_to_system = (
+            self.root_system_before_provision == system
+            or (
+                self.root_system_before_provision is None
+                and (
+                    not self.root_tunnel_id_before_provision
+                    or self.root_tunnel_id_before_provision == tunnel_id
+                )
+                and (
+                    not self.root_tunnel_token_before_provision
+                    or self.root_tunnel_id_before_provision == tunnel_id
+                )
+            )
+        )
+        if root_tunnel_belongs_to_system:
+            self.root_env.set("CLOUDFLARE_TUNNEL_ID", tunnel_id)
+            self.root_env.set("CLOUDFLARE_TUNNEL_TOKEN", tunnel_token)
         self.frontend_env.set("TENANT_CONFIG_READ_SECRET", read_secret)
 
         pi_api_key = self.pi_key(system)
@@ -1608,9 +1751,10 @@ def print_credentials(provisioner: Provisioner) -> None:
         print(f"  {system}: device credentials are in {provisioner.rel(env.path)}")
     if provisioner.technician_env is not None:
         print(
-            "  factory-admin and Cloudflare Access credentials: "
+            "  factory-admin and tunnel credentials: "
             f"{provisioner.rel(provisioner.technician_env.path)}"
         )
+    print(f"  shared Cloudflare Access credentials: {provisioner.rel(provisioner.frontend_env.path)}")
 
 
 def print_next_steps(provisioner: Provisioner, args: argparse.Namespace) -> None:
@@ -1693,20 +1837,21 @@ def run_check(root: Path, systems: list[str]) -> int:
     )
     if root_env.get("CF_ACCESS_CLIENT_SECRET") or root_env.get("CF_ACCESS_CLIENT_ID"):
         problems.append(".env: Cloudflare Access credentials belong only in the BFF environment")
-    technician = technician_envs.get(systems[0])
-    if technician is not None:
-        mismatch(
-            frontend_env.path,
-            "CF_ACCESS_CLIENT_ID",
-            frontend_env.get("CF_ACCESS_CLIENT_ID"),
-            technician.get("CF_ACCESS_CLIENT_ID"),
-        )
-        mismatch(
-            frontend_env.path,
-            "CF_ACCESS_CLIENT_SECRET",
-            frontend_env.get("CF_ACCESS_CLIENT_SECRET"),
-            technician.get("CF_ACCESS_CLIENT_SECRET"),
-        )
+    all_tenant_states = {
+        path.parent.name: EnvFile(path)
+        for path in (root / "dist" / "provisioning").glob("*/technician.env")
+    }
+    for system in systems:
+        tunnel_state_id = all_tenant_states.get(system)
+        tunnel_id = tunnel_state_id.get("CLOUDFLARE_TUNNEL_ID") if tunnel_state_id else None
+        if not tunnel_id:
+            continue
+        for other_system, other_env in all_tenant_states.items():
+            if other_system != system and other_env.get("CLOUDFLARE_TUNNEL_ID") == tunnel_id:
+                problems.append(
+                    f"dist/provisioning/{system}/technician.env: tunnel ID is also recorded "
+                    f"for {other_system}"
+                )
 
     if (root_env.get("ExternalAuth__InternalSecret") or "") != (internal or ""):
         problems.append(".env: ExternalAuth__InternalSecret does not match INTERNAL_API_SECRET")
