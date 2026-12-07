@@ -19,6 +19,9 @@ public sealed class PiAuthOptions
     /// <summary>System that owns <see cref="ApiKey"/>. Defaults to <c>sys-001</c>.</summary>
     public string DefaultSystemId { get; set; } = DefaultSystemIdValue;
 
+    public string EffectiveDefaultSystemId =>
+        string.IsNullOrWhiteSpace(DefaultSystemId) ? DefaultSystemIdValue : DefaultSystemId;
+
     /// <summary>
     /// Optional identity of this Pi/backend. When set, dashboard JWTs whose <c>system_id</c> claim
     /// names a different system are rejected, so a single-Pi node can never be driven by tokens

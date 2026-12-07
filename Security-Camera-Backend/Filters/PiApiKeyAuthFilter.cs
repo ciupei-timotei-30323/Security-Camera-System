@@ -43,9 +43,7 @@ public sealed class PiApiKeyAuthFilter : IAsyncActionFilter
         {
             AddConfiguredKey(
                 piAuth.ApiKey,
-                string.IsNullOrWhiteSpace(piAuth.DefaultSystemId)
-                    ? PiAuthOptions.DefaultSystemIdValue
-                    : piAuth.DefaultSystemId);
+                piAuth.EffectiveDefaultSystemId);
         }
 
         foreach (var (systemId, apiKey) in piAuth.Systems)

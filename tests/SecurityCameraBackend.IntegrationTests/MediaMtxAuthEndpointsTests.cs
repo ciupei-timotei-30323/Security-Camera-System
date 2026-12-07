@@ -34,6 +34,22 @@ public sealed class MediaMtxAuthEndpointsTests(IntegrationTestFactory factory)
     }
 
     [Fact]
+    public async Task Publish_WithLegacyKeyForConfiguredDefaultSystem_IsAllowed()
+    {
+        using var client = factory.CreateClient();
+
+        var response = await AuthorizeAsync(client, new
+        {
+            action = "publish",
+            path = "sys-002",
+            password = IntegrationTestFactory.PiApiKeySys002,
+            protocol = "rtsp"
+        });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [Fact]
     public async Task Publish_AcceptsLeadingSlashAndQueryToken()
     {
         using var client = factory.CreateClient();

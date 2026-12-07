@@ -216,9 +216,7 @@ public sealed class MediaMtxPathAuthorizer(
         if (!string.IsNullOrWhiteSpace(_piAuth.ApiKey)
             && PiApiKeyHasher.FixedTimeEquals(_piAuth.ApiKey, apiKey))
         {
-            return string.IsNullOrWhiteSpace(_piAuth.DefaultSystemId)
-                ? PiAuthOptions.DefaultSystemIdValue
-                : _piAuth.DefaultSystemId;
+            return _piAuth.EffectiveDefaultSystemId;
         }
 
         foreach (var (systemId, key) in _piAuth.Systems)

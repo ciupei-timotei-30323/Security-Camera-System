@@ -25,16 +25,19 @@ public sealed class AdminUserSeeder(
         logger.LogInformation("Applying pending database migrations...");
         await dbContext.Database.MigrateAsync(cancellationToken);
 
-        // Older deployments only had a single Pi. Keep that deployment working as sys-001 and
-        // register its configured API key against the default system.
+        // The legacy single-key setting belongs to PiAuth:DefaultSystemId. Its default remains
+        // sys-001 for older deployments, while a tenant-specific Compose deployment may override it.
         var systemRegistry = scope.ServiceProvider.GetRequiredService<ISystemRegistry>();
         var piAuth = scope.ServiceProvider
             .GetRequiredService<IOptions<PiAuthOptions>>()
             .Value;
+        var defaultSystemId = piAuth.EffectiveDefaultSystemId;
 
         await systemRegistry.EnsureSystemExistsAsync(
-            CameraSystem.DefaultSystemId,
-            "Default camera system",
+            defaultSystemId,
+            defaultSystemId == CameraSystem.DefaultSystemId
+                ? "Default camera system"
+                : $"Camera system {defaultSystemId}",
             piAuth.ApiKey,
             cancellationToken);
 
